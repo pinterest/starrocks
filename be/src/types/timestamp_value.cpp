@@ -405,7 +405,7 @@ bool TimestampValue::from_uncommon_format_str(const char* format, int format_len
     bool result = from_uncommon_format_str(format, format_len, value, value_len, &content, nullptr);
     if (result) {
         _timestamp = timestamp::from_datetime(content._year, content._month, content._day, content._hour,
-                                              content._minute, content._second, 0);
+                                              content._minute, content._second, content._microsecond);
     }
     return result;
 }
@@ -837,6 +837,16 @@ int64_t TimestampValue::to_unix_second() const {
 }
 
 // return microseconds since epoch.
+int64_t TimestampValue::to_unix_microsecond() const {
+    int64_t result = timestamp::to_julian(_timestamp);
+    result *= SECS_PER_DAY;
+    result -= timestamp::UNIX_EPOCH_SECONDS;
+    result *= USECS_PER_SEC;
+    result += timestamp::to_time(_timestamp);
+    return result;
+}
+
+// return milliseconds since epoch.
 int64_t TimestampValue::to_unixtime() const {
     int64_t result = timestamp::to_julian(_timestamp);
     result *= SECS_PER_DAY;

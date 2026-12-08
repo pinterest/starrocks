@@ -75,6 +75,8 @@ public class LakeTableHelper {
         boolean succ = cleaner.cleanTable();
         if (succ) {
             table.removeTabletsFromInvertedIndex();
+            // Best-effort deletion: StarMgrMetaSyncer will clean up any remaining orphaned shard groups.
+            deleteShardGroupMeta(table);
         }
         return succ;
     }
@@ -163,6 +165,29 @@ public class LakeTableHelper {
             }
         }
         return ret;
+    }
+
+    /**
+     * Best-effort deletion of all shard group meta (shards meta included) of a table from StarManager.
+     * If some shard groups fail to be deleted, StarMgrMetaSyncer will eventually clean them up.
+     */
+    static void deleteShardGroupMeta(OlapTable table) {
+        StarOSAgent starOSAgent = GlobalStateMgr.getCurrentState().getStarOSAgent();
+        Set<Long> shardGroupIds = new HashSet<>();
+        for (Partition partition : table.getAllPartitions()) {
+            for (PhysicalPartition subPartition : partition.getSubPartitions()) {
+                for (MaterializedIndex index : subPartition.getMaterializedIndices(MaterializedIndex.IndexExtState.ALL)) {
+                    long shardGroupId = index.getShardGroupId();
+                    if (shardGroupId != PhysicalPartition.INVALID_SHARD_GROUP_ID) {
+                        shardGroupIds.add(shardGroupId);
+                    }
+                }
+            }
+        }
+        if (!shardGroupIds.isEmpty()) {
+            starOSAgent.deleteShardGroup(new ArrayList<>(shardGroupIds));
+            LOG.debug("Deleted shard groups of table {}, group ids: {}", table.getId(), shardGroupIds);
+        }
     }
 
     /**
@@ -257,5 +282,30 @@ public class LakeTableHelper {
                 sourceType == TransactionState.LoadJobSourceType.ROUTINE_LOAD_TASK ||
                 sourceType == TransactionState.LoadJobSourceType.INSERT_STREAMING ||
                 sourceType == TransactionState.LoadJobSourceType.BATCH_LOAD_JOB;
+    }
+
+    /**
+     * Computes the minimum active transaction ID that must be preserved for vacuum operations.
+     * This considers:
+     * 1. Database-level minimum active transaction ID from the global transaction manager
+     * 2. Active schema change jobs' transaction IDs
+     * 3. Active rollup (materialized view) jobs' transaction IDs
+     *
+     * The minimum across all these sources is returned to ensure vacuum does not delete
+     * data still needed by any active operation.
+     *
+     * @param dbId the database ID
+     * @param tableId the table ID
+     * @return the minimum active transaction ID that must be preserved
+     */
+    public static long computeMinActiveTxnId(long dbId, long tableId) {
+        long dbMinTxnId = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                .getMinActiveTxnIdOfDatabase(dbId);
+        Optional<Long> schemaChangeMinTxnId = GlobalStateMgr.getCurrentState().getSchemaChangeHandler()
+                .getActiveTxnIdOfTable(tableId);
+        Optional<Long> rollupMinTxnId = GlobalStateMgr.getCurrentState().getRollupHandler()
+                .getActiveTxnIdOfTable(tableId);
+        return Math.min(Math.min(dbMinTxnId, schemaChangeMinTxnId.orElse(Long.MAX_VALUE)),
+                rollupMinTxnId.orElse(Long.MAX_VALUE));
     }
 }

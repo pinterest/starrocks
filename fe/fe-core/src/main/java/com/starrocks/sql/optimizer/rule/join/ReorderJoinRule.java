@@ -56,6 +56,8 @@ import java.util.Optional;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import static com.starrocks.sql.optimizer.statistics.StatisticsCalcUtils.ensureStatistics;
+
 public class ReorderJoinRule extends Rule {
     public ReorderJoinRule() {
         super(RuleType.TF_MULTI_JOIN_ORDER, Pattern.create(OperatorType.PATTERN));
@@ -278,6 +280,13 @@ public class ReorderJoinRule extends Rule {
 
         public OptExpression rewrite(OptExpression optExpression, ColumnRefSet requiredColumns) {
             Operator operator = optExpression.getOp();
+            // The operator consumes the columns referenced by its own predicate (the filter is applied
+            // before the projection). Treat them as required so projection pruning below cannot drop a
+            // pass-through column that the predicate still references -- otherwise the rebuilt statistics
+            // would lack that column and statistics estimation throws "missing statistic of col".
+            if (operator.getPredicate() != null) {
+                requiredColumns.union(operator.getPredicate().getUsedColumns());
+            }
             if (operator.getProjection() != null) {
                 Projection projection = operator.getProjection();
 
@@ -337,8 +346,10 @@ public class ReorderJoinRule extends Rule {
 
             requireColumns = ((LogicalJoinOperator) optExpression.getOp()).getRequiredChildInputColumns();
             requireColumns.union(newOutputColumns);
-            OptExpression left = rewrite(optExpression.inputAt(0), (ColumnRefSet) requireColumns.clone());
-            OptExpression right = rewrite(optExpression.inputAt(1), (ColumnRefSet) requireColumns.clone());
+            OptExpression left = rewrite(optExpression.inputAt(0), requireColumns.clone());
+            OptExpression right = rewrite(optExpression.inputAt(1), requireColumns.clone());
+            ensureStatistics(left, optimizerContext);
+            ensureStatistics(right, optimizerContext);
 
             OptExpression joinOpt = OptExpression.create(joinOperator, Lists.newArrayList(left, right));
             joinOpt.deriveLogicalPropertyItself();
@@ -427,6 +438,8 @@ public class ReorderJoinRule extends Rule {
 
             OptExpression left = rewrite(optExpression.inputAt(0));
             OptExpression right = rewrite(optExpression.inputAt(1));
+            ensureStatistics(left, optimizerContext);
+            ensureStatistics(right, optimizerContext);
 
             ColumnRefSet outputColumns = new ColumnRefSet();
             if (optExpression.getOp().getProjection() != null) {

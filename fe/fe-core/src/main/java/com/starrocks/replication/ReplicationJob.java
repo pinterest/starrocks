@@ -22,6 +22,7 @@ import com.google.gson.annotations.SerializedName;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.Table;
@@ -771,20 +772,36 @@ public class ReplicationJob implements GsonPostProcessable {
     private static Map<Long, PartitionInfo> initPartitionInfos(OlapTable table, OlapTable srcTable,
             SystemInfoService srcSystemInfoService) {
         Map<Long, PartitionInfo> partitionInfos = Maps.newHashMap();
-        for (PhysicalPartition physicalPartition : table.getPhysicalPartitions()) {
-            PhysicalPartition srcPartition = srcTable.getPhysicalPartition(physicalPartition.getName());
-            Preconditions.checkState(physicalPartition.getCommittedDataVersion() == physicalPartition.getDataVersion(),
-                    "Partition " + physicalPartition.getName() + " in table " + table.getName()
-                            + " publish version not finished");
-            Preconditions.checkState(physicalPartition.getDataVersion() <= srcPartition.getDataVersion(),
-                    "Target data version: " + physicalPartition.getDataVersion()
-                            + " is larger than source data version: " + srcPartition.getDataVersion());
-            if (physicalPartition.getDataVersion() == srcPartition.getDataVersion()) {
+        for (Partition partition : table.getPartitions()) {
+            Partition srcPartition = srcTable.getPartition(partition.getName(), false);
+            if (srcPartition == null) {
+                LOG.info("Partition {} in src table {} not found", partition.getName(), srcTable.getName());
                 continue;
             }
-            PartitionInfo partitionInfo = initPartitionInfo(table, srcTable, physicalPartition, srcPartition,
-                    srcSystemInfoService);
-            partitionInfos.put(partitionInfo.getPartitionId(), partitionInfo);
+
+            List<PhysicalPartition> physicalPartitions = getOrderedPhysicalPartitions(partition);
+            List<PhysicalPartition> srcPhysicalPartitions = getOrderedPhysicalPartitions(srcPartition);
+            Preconditions.checkState(physicalPartitions.size() == srcPhysicalPartitions.size(),
+                    "Target physical partition size: " + physicalPartitions.size()
+                            + " is not equal to source physical partition size: " + srcPhysicalPartitions.size());
+
+            for (int i = 0; i < physicalPartitions.size(); ++i) {
+                PhysicalPartition physicalPartition = physicalPartitions.get(i);
+                PhysicalPartition srcPhysicalPartition = srcPhysicalPartitions.get(i);
+                Preconditions.checkState(
+                        physicalPartition.getCommittedDataVersion() == physicalPartition.getDataVersion(),
+                        "Partition " + partition.getName() + "(" + physicalPartition.getId() + ") in table "
+                                + table.getName() + " publish version not finished");
+                Preconditions.checkState(physicalPartition.getDataVersion() <= srcPhysicalPartition.getDataVersion(),
+                        "Target data version: " + physicalPartition.getDataVersion()
+                                + " is larger than source data version: " + srcPhysicalPartition.getDataVersion());
+                if (physicalPartition.getDataVersion() == srcPhysicalPartition.getDataVersion()) {
+                    continue;
+                }
+                PartitionInfo partitionInfo = initPartitionInfo(table, srcTable, physicalPartition,
+                        srcPhysicalPartition, srcSystemInfoService);
+                partitionInfos.put(partitionInfo.getPartitionId(), partitionInfo);
+            }
         }
         return partitionInfos;
     }
@@ -821,6 +838,15 @@ public class ReplicationJob implements GsonPostProcessable {
             tabletInfos.put(tabletInfo.getTabletId(), tabletInfo);
         }
         return new IndexInfo(index.getId(), schemaHash, srcSchemaHash, tabletInfos);
+    }
+
+    private static List<PhysicalPartition> getOrderedPhysicalPartitions(Partition partition) {
+        List<PhysicalPartition> physicalPartitions = partition.getSubPartitions().stream()
+                .sorted((left, right) -> Long.compare(left.getId(), right.getId()))
+                .collect(Collectors.toList());
+        Preconditions.checkState(!physicalPartitions.isEmpty()
+                && physicalPartitions.get(0).getId() == partition.getDefaultPhysicalPartition().getId());
+        return physicalPartitions;
     }
 
     private static TabletInfo initTabletInfo(Tablet tablet, Tablet srcTablet,
@@ -878,6 +904,27 @@ public class ReplicationJob implements GsonPostProcessable {
         Locker locker = new Locker();
         locker.lockTableWithIntensiveDbLock(databaseId, tableId, LockType.WRITE);
         try {
+            OlapTable table = (OlapTable) GlobalStateMgr.getServingState().getLocalMetastore()
+                    .getTable(databaseId, tableId);
+            if (table == null) {
+                throw new StarRocksException("Table " + tableId + " is not found when committing replication");
+            }
+
+            for (PartitionInfo partitionInfo : partitionInfos.values()) {
+                PhysicalPartition partition = table.getPhysicalPartition(partitionInfo.getPartitionId());
+                if (partition == null) {
+                    continue;
+                }
+                long committedDataVersion = partition.getCommittedDataVersion();
+                long currentDataVersion = partition.getDataVersion();
+                long expectedDataVersion = partitionInfo.getDataVersion();
+                if (committedDataVersion != currentDataVersion || currentDataVersion != expectedDataVersion) {
+                    throw new StarRocksException("Partition " + partitionInfo.getPartitionId() +
+                            " data version mismatch for replication, committed: " + committedDataVersion +
+                            ", current: " + currentDataVersion + ", expected: " + expectedDataVersion);
+                }
+            }
+
             GlobalStateMgr.getServingState().getGlobalTransactionMgr().commitTransaction(databaseId,
                     transactionId, tabletsCommitInfo.first, tabletsCommitInfo.second, attachment);
         } finally {
@@ -1038,7 +1085,7 @@ public class ReplicationJob implements GsonPostProcessable {
     }
 
     private boolean isCrashRecovery() {
-        return runningTasks.isEmpty() && finishedTasks.isEmpty();
+        return runningTasks.isEmpty() && finishedTasks.isEmpty() && (taskNum == 0);
     }
 
     @Override

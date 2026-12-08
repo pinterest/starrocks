@@ -23,6 +23,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.Type;
+import com.starrocks.common.Pair;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
@@ -34,9 +35,11 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.pattern.Pattern;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.RuleType;
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.collections4.MapUtils;
 
 import java.util.List;
 import java.util.Map;
@@ -59,9 +62,21 @@ public class PushDownAggToMetaScanRule extends TransformationRule {
             return false;
         }
         for (Map.Entry<ColumnRefOperator, ScalarOperator> entry : projectOperator.getColumnRefMap().entrySet()) {
-            if (!entry.getKey().equals(entry.getValue())) {
-                return false;
+            if (entry.getKey().equals(entry.getValue())) {
+                continue;
             }
+            // Allow constant columns for count(*) and count(constant), e.g., count(1)
+            // When count(1), Project outputs a constant column
+            // If there's any count aggregation, allow the constant column to pass
+            if (entry.getValue() instanceof ConstantOperator) {
+                boolean hasCountAgg = agg.getAggregations().values().stream()
+                        .anyMatch(aggCall -> aggCall.getFnName().equals(FunctionSet.COUNT));
+                if (hasCountAgg) {
+                    continue;
+                }
+            }
+
+            return false;
         }
 
         for (CallOperator aggCall : agg.getAggregations().values()) {
@@ -75,18 +90,19 @@ public class PushDownAggToMetaScanRule extends TransformationRule {
         }
 
         LogicalMetaScanOperator metaScan = (LogicalMetaScanOperator) input.inputAt(0).inputAt(0).getOp();
-        return metaScan.getAggColumnIdToNames().isEmpty();
+        return metaScan.getAggColumnIdToColumns().isEmpty();
     }
 
     @Override
     public List<OptExpression> transform(OptExpression input, OptimizerContext context) {
         LogicalAggregationOperator agg = (LogicalAggregationOperator) input.getOp();
+        LogicalProjectOperator project = (LogicalProjectOperator) input.inputAt(0).getOp();
         LogicalMetaScanOperator metaScan = (LogicalMetaScanOperator) input.inputAt(0).inputAt(0).getOp();
         ColumnRefFactory columnRefFactory = context.getColumnRefFactory();
 
         Preconditions.checkState(agg.getGroupingKeys().isEmpty());
 
-        Map<Integer, String> aggColumnIdToNames = Maps.newHashMap();
+        Map<Integer, Pair<String, Column>> aggColumnIdToColumns = Maps.newHashMap();
         Map<ColumnRefOperator, CallOperator> newAggCalls = Maps.newHashMap();
         Map<ColumnRefOperator, Column> newScanColumnRefs = Maps.newHashMap();
 
@@ -96,15 +112,36 @@ public class PushDownAggToMetaScanRule extends TransformationRule {
             CallOperator aggCall = kv.getValue();
             ColumnRefOperator usedColumn;
 
+            String aggFuncName;
             String metaColumnName;
-            if (aggCall.getFnName().equals(FunctionSet.COUNT) && aggCall.getChildren().isEmpty()) {
+            // For count(*) and count(constant), use rows_<column> meta column
+            // getUsedColumns().isEmpty() returns true for both count(*) and count(constant)
+            // because constants don't produce column references
+            if (aggCall.getFnName().equals(FunctionSet.COUNT) && aggCall.getUsedColumns().isEmpty()) {
                 usedColumn = metaScan.getOutputColumns().get(0);
+                aggFuncName = "rows";
                 metaColumnName = "rows_" + usedColumn.getName();
+            } else if (MapUtils.isNotEmpty(project.getColumnRefMap())) {
+                ColumnRefSet usedColumns = aggCall.getUsedColumns();
+                Preconditions.checkArgument(usedColumns.cardinality() == 1);
+                List<ColumnRefOperator> columnRefOperators = usedColumns.getColumnRefOperators(columnRefFactory);
+                ScalarOperator projectValue = project.getColumnRefMap().get(columnRefOperators.get(0));
+                // If Project outputs a constant (e.g., count(1)), treat it as count(*) and use rows_ meta column
+                if (aggCall.getFnName().equals(FunctionSet.COUNT) && projectValue instanceof ConstantOperator) {
+                    usedColumn = metaScan.getOutputColumns().get(0);
+                    aggFuncName = "rows";
+                    metaColumnName = "rows_" + usedColumn.getName();
+                } else {
+                    usedColumn = (ColumnRefOperator) projectValue;
+                    aggFuncName = aggCall.getFnName();
+                    metaColumnName = aggFuncName + "_" + usedColumn.getName();
+                }
             } else {
                 ColumnRefSet usedColumns = aggCall.getUsedColumns();
                 Preconditions.checkArgument(usedColumns.cardinality() == 1);
                 usedColumn = columnRefFactory.getColumnRef(usedColumns.getFirstId());
-                metaColumnName = aggCall.getFnName() + "_" + usedColumn.getName();
+                aggFuncName = aggCall.getFnName();
+                metaColumnName = aggFuncName + "_" + usedColumn.getName();
             }
 
             Type columnType = aggCall.getType();
@@ -115,7 +152,6 @@ public class PushDownAggToMetaScanRule extends TransformationRule {
             }
 
             ColumnRefOperator metaColumn = columnRefFactory.create(metaColumnName, columnType, true);
-            aggColumnIdToNames.put(metaColumn.getId(), metaColumnName);
 
             Column c = metaScan.getColRefToColumnMetaMap().get(usedColumn);
             Column copiedColumn = c.deepCopy();
@@ -126,6 +162,7 @@ public class PushDownAggToMetaScanRule extends TransformationRule {
             }
             copiedColumn.setIsAllowNull(true);
             newScanColumnRefs.put(metaColumn, copiedColumn);
+            aggColumnIdToColumns.put(metaColumn.getId(), Pair.create(aggFuncName, copiedColumn));
 
             // DictMerge meta aggregate function is special, need change their types from
             // VARCHAR to ARRAY_VARCHAR
@@ -152,7 +189,7 @@ public class PushDownAggToMetaScanRule extends TransformationRule {
         LogicalMetaScanOperator newMetaScan = LogicalMetaScanOperator.builder()
                 .withOperator(metaScan)
                 .setColRefToColumnMetaMap(newScanColumnRefs)
-                .setAggColumnIdToNames(aggColumnIdToNames)
+                .setAggColumnIdToColumns(aggColumnIdToColumns)
                 .build();
 
         LogicalAggregationOperator newAggOperator = new LogicalAggregationOperator(

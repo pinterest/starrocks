@@ -39,7 +39,9 @@
 #include <vector>
 
 #include "common/config.h"
+#include "common/logging.h"
 #include "common/statusor.h"
+#include "exec/pipeline/schedule/pipeline_timer.h"
 #include "gen_cpp/Types_types.h" // TNetworkAddress
 #include "gen_cpp/internal_service.pb.h"
 #include "service/brpc.h"
@@ -50,133 +52,126 @@
 
 namespace starrocks {
 
-// map used
-class BrpcStubCache {
+class ExecEnv;
+
+template <typename StubCacheT>
+class EndpointCleanupTask : public pipeline::PipelineTimerTask {
 public:
-    BrpcStubCache() {
-        _stub_map.init(239);
-        REGISTER_GAUGE_STARROCKS_METRIC(brpc_endpoint_stub_count, [this]() {
-            std::lock_guard<SpinLock> l(_lock);
-            return _stub_map.size();
-        });
-    }
-    ~BrpcStubCache() {
-        for (auto& stub : _stub_map) {
-            delete stub.second;
+    EndpointCleanupTask(StubCacheT* cache, const butil::EndPoint& endpoint, int64_t ttl_seconds)
+            : _cache(cache), _endpoint(endpoint), _ttl_seconds(ttl_seconds) {}
+
+    void Run() override {
+        std::lock_guard<SpinLock> l(_cache->_lock);
+        if (_cache->_stopping) {
+            return;
+        }
+        if (!_cache->is_cleanup_task_owner_locked(_endpoint, this)) {
+            return;
+        }
+        const int64_t now_us = butil::gettimeofday_us();
+        if (now_us >= _deadline) {
+            LOG(INFO) << "cleanup brpc stub, endpoint:" << _endpoint << ", idle for " << (now_us - _deadline) / 1000
+                      << "ms past deadline";
+            _cache->_stub_map.erase(_endpoint);
+            return;
+        }
+
+        auto new_task = std::make_shared<EndpointCleanupTask<StubCacheT>>(_cache, _endpoint, _ttl_seconds);
+        new_task->renew_deadline_locked(_deadline);
+        if (!_cache->replace_cleanup_task_locked(_endpoint, new_task)) {
+            return;
+        }
+
+        timespec tm = butil::microseconds_to_timespec(_deadline);
+        auto status = _cache->_pipeline_timer->schedule(new_task.get(), tm);
+        if (!status.ok()) {
+            LOG(WARNING) << "Failed to reschedule brpc cleanup task: " << _endpoint;
+            _cache->_stub_map.erase(_endpoint);
         }
     }
 
-    std::shared_ptr<PInternalService_RecoverableStub> get_stub(const butil::EndPoint& endpoint) {
-        std::lock_guard<SpinLock> l(_lock);
-        auto stub_pool = _stub_map.seek(endpoint);
-        if (stub_pool == nullptr) {
-            StubPool* pool = new StubPool();
-            _stub_map.insert(endpoint, pool);
-            return pool->get_or_create(endpoint);
-        }
-        return (*stub_pool)->get_or_create(endpoint);
-    }
-
-    std::shared_ptr<PInternalService_RecoverableStub> get_stub(const TNetworkAddress& taddr) {
-        return get_stub(taddr.hostname, taddr.port);
-    }
-
-    std::shared_ptr<PInternalService_RecoverableStub> get_stub(const std::string& host, int port) {
-        butil::EndPoint endpoint;
-        std::string realhost;
-        std::string brpc_url;
-        realhost = host;
-        if (!is_valid_ip(host)) {
-            Status status = hostname_to_ip(host, realhost);
-            if (!status.ok()) {
-                LOG(WARNING) << "failed to get ip from host:" << status.to_string();
-                return nullptr;
-            }
-        }
-        brpc_url = get_host_port(realhost, port);
-        if (str2endpoint(brpc_url.c_str(), &endpoint)) {
-            LOG(WARNING) << "unknown endpoint, host=" << host;
-            return nullptr;
-        }
-        return get_stub(endpoint);
-    }
+    void renew_deadline_locked(int64_t new_deadline) { _deadline = new_deadline; }
+    int64_t deadline_locked() const { return _deadline; }
 
 private:
+    StubCacheT* _cache;
+    butil::EndPoint _endpoint;
+    int64_t _deadline{0};
+    int64_t _ttl_seconds{0};
+};
+
+class BrpcStubCache {
+public:
+    BrpcStubCache(ExecEnv* exec_env);
+    ~BrpcStubCache();
+
+    std::shared_ptr<PInternalService_RecoverableStub> get_stub(const butil::EndPoint& endpoint);
+    std::shared_ptr<PInternalService_RecoverableStub> get_stub(const TNetworkAddress& taddr);
+    std::shared_ptr<PInternalService_RecoverableStub> get_stub(const std::string& host, int port);
+
+private:
+    friend class EndpointCleanupTask<BrpcStubCache>;
+
+    bool is_cleanup_task_owner_locked(const butil::EndPoint& endpoint,
+                                      const EndpointCleanupTask<BrpcStubCache>* task) const {
+        auto pool = _stub_map.seek(endpoint);
+        return pool != nullptr && (*pool)->_cleanup_task.get() == task;
+    }
+
+    bool replace_cleanup_task_locked(const butil::EndPoint& endpoint,
+                                     std::shared_ptr<EndpointCleanupTask<BrpcStubCache>> task);
+
     // StubPool is used to store all stubs with a single endpoint, and the client in the same BE process maintains up to
     // brpc_max_connections_per_server single connections with each server.
     // These connections will be created during the first few accesses and will be reused later.
     struct StubPool {
-        StubPool() { _stubs.reserve(config::brpc_max_connections_per_server); }
-
-        std::shared_ptr<PInternalService_RecoverableStub> get_or_create(const butil::EndPoint& endpoint) {
-            if (UNLIKELY(_stubs.size() < config::brpc_max_connections_per_server)) {
-                auto stub = std::make_shared<PInternalService_RecoverableStub>(endpoint, "");
-                if (!stub->reset_channel().ok()) {
-                    return nullptr;
-                }
-                _stubs.push_back(stub);
-                return stub;
-            }
-            if (++_idx >= config::brpc_max_connections_per_server) {
-                _idx = 0;
-            }
-            return _stubs[_idx];
-        }
+        StubPool();
+        ~StubPool();
+        std::shared_ptr<PInternalService_RecoverableStub> get_or_create(const butil::EndPoint& endpoint);
 
         std::vector<std::shared_ptr<PInternalService_RecoverableStub>> _stubs;
         int64_t _idx = -1;
+        std::shared_ptr<EndpointCleanupTask<BrpcStubCache>> _cleanup_task;
     };
 
     SpinLock _lock;
-    butil::FlatMap<butil::EndPoint, StubPool*> _stub_map;
+    butil::FlatMap<butil::EndPoint, std::shared_ptr<StubPool>> _stub_map;
+    pipeline::PipelineTimer* _pipeline_timer;
+    bool _stopping{false};
 };
 
 class HttpBrpcStubCache {
 public:
-    static HttpBrpcStubCache* getInstance() {
-        static HttpBrpcStubCache cache;
-        return &cache;
-    }
-
-    StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> get_http_stub(const TNetworkAddress& taddr) {
-        butil::EndPoint endpoint;
-        std::string realhost;
-        std::string brpc_url;
-        realhost = taddr.hostname;
-        if (!is_valid_ip(taddr.hostname)) {
-            Status status = hostname_to_ip(taddr.hostname, realhost);
-            if (!status.ok()) {
-                LOG(WARNING) << "failed to get ip from host:" << status.to_string();
-                return nullptr;
-            }
-        }
-        brpc_url = get_host_port(realhost, taddr.port);
-        if (str2endpoint(brpc_url.c_str(), &endpoint)) {
-            return Status::RuntimeError("unknown endpoint, host = " + taddr.hostname);
-        }
-        // get is exist
-        std::lock_guard<SpinLock> l(_lock);
-        auto stub_ptr = _stub_map.seek(endpoint);
-        if (stub_ptr != nullptr) {
-            return *stub_ptr;
-        }
-        // create
-        auto stub = std::make_shared<PInternalService_RecoverableStub>(endpoint, "http");
-        if (!stub->reset_channel().ok()) {
-            return Status::RuntimeError("init brpc http channel error on " + taddr.hostname + ":" +
-                                        std::to_string(taddr.port));
-        }
-        _stub_map.insert(endpoint, stub);
-        return stub;
-    }
+    static HttpBrpcStubCache* getInstance();
+    StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> get_http_stub(const TNetworkAddress& taddr);
+    void shutdown();
 
 private:
-    HttpBrpcStubCache() { _stub_map.init(500); }
-    HttpBrpcStubCache(const HttpBrpcStubCache& cache) = delete;
-    HttpBrpcStubCache& operator=(const HttpBrpcStubCache& cache) = delete;
+    HttpBrpcStubCache();
+    HttpBrpcStubCache(const HttpBrpcStubCache&) = delete;
+    HttpBrpcStubCache& operator=(const HttpBrpcStubCache&) = delete;
+    ~HttpBrpcStubCache();
+
+    friend class EndpointCleanupTask<HttpBrpcStubCache>;
+
+    bool is_cleanup_task_owner_locked(const butil::EndPoint& endpoint,
+                                      const EndpointCleanupTask<HttpBrpcStubCache>* task) const {
+        auto entry = _stub_map.seek(endpoint);
+        return entry != nullptr && entry->cleanup_task.get() == task;
+    }
+
+    bool replace_cleanup_task_locked(const butil::EndPoint& endpoint,
+                                     std::shared_ptr<EndpointCleanupTask<HttpBrpcStubCache>> task);
+
+    struct StubEntry {
+        std::shared_ptr<PInternalService_RecoverableStub> stub;
+        std::shared_ptr<EndpointCleanupTask<HttpBrpcStubCache>> cleanup_task;
+    };
 
     SpinLock _lock;
-    butil::FlatMap<butil::EndPoint, std::shared_ptr<PInternalService_RecoverableStub>> _stub_map;
+    butil::FlatMap<butil::EndPoint, StubEntry> _stub_map;
+    pipeline::PipelineTimer* _pipeline_timer;
+    bool _stopping{false};
 };
 
 } // namespace starrocks

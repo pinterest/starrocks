@@ -5,6 +5,8 @@ sidebar_position: 30
 
 # LDAP Authentication
 
+import LDAPSSLLink from '../../../_assets/commonMarkdown/ldap_ssl_link.mdx'
+
 In addition to native password-based authentication, StarRocks also supports the LDAP authentication.
 
 This topic describes how to manually create and authenticate users using LDAP in StarRocks. For instructions on how to integrate StarRocks with your LDAP service using security integration, see [Authenticate with Security Integration](./security_integration.md). For more information on how to authenticate user groups in your LDAP service, see [Authenticate User Groups](../group_provider.md).
@@ -93,14 +95,14 @@ LDAP authentication requires the client to pass on a clear-text password to Star
 Add `--default-auth mysql_clear_password --enable-cleartext-plugin` when executing:
 
 ```sql
-mysql -utom -P8030 -h127.0.0.1 -p --default-auth mysql_clear_password --enable-cleartext-plugin
+mysql -utom -P9030 -h127.0.0.1 -p --default-auth mysql_clear_password --enable-cleartext-plugin
 ```
 
 ### Connect from JDBC/ODBC client with LDAP
 
 - **JDBC**
 
-Note that when you use JDBC connections, you must enable SSL on the server side. For more information, see [SSL Authentication](../ssl_authentication.md).
+<LDAPSSLLink />
 
 JDBC 5:
 

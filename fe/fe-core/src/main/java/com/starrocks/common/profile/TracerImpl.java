@@ -42,24 +42,49 @@ class TracerImpl extends Tracer {
         this.reasonTracer = reasonTracer;
     }
 
+    @Override
+    public Tracer fork(boolean retainScope) {
+        return new TracerImpl(
+                this.timing,                     // shared — unified time base
+                this.watcher.fork(retainScope),  // forked — retainScope copies levels
+                this.varTracer,                  // shared — no record/count calls in parallel paths
+                this.logTracer,                  // shared — already sync-safe
+                this.reasonTracer                // shared — already sync-safe
+        );
+    }
+
+    @Override
+    public void mergeFrom(Tracer other) {
+        if (other instanceof TracerImpl) {
+            TracerImpl o = (TracerImpl) other;
+            this.watcher.mergeFrom(o.watcher);
+        }
+    }
+
     private long timePoint() {
         return timing.elapsed(TimeUnit.MILLISECONDS);
     }
 
-    public Timer watchScope(String name) {
-        tracerCost.start();
-        Timer t = watcher.scope(timePoint(), name);
-        tracerCost.stop();
-        return t;
+    private long timePointNanoSecond() {
+        return timing.elapsed(TimeUnit.NANOSECONDS);
     }
 
-    public void log(String event) {
+    public synchronized Timer watchScope(String name) {
+        tracerCost.start();
+        try {
+            return watcher.scope(timePointNanoSecond(), name);
+        } finally {
+            tracerCost.stop();
+        }
+    }
+
+    public synchronized void log(String event) {
         tracerCost.start();
         logTracer.log(timePoint(), event);
         tracerCost.stop();
     }
 
-    public void log(String event, Object... args) {
+    public synchronized void log(String event, Object... args) {
         tracerCost.start();
         logTracer.log(timePoint(), event, args);
         tracerCost.stop();
@@ -67,26 +92,26 @@ class TracerImpl extends Tracer {
 
     @Override
     // lazy log, use it if you want to avoid construct log string when log is disabled
-    public void log(Function<Object[], String> func, Object... args) {
+    public synchronized void log(Function<Object[], String> func, Object... args) {
         tracerCost.start();
         logTracer.log(timePoint(), func, args);
         tracerCost.stop();
     }
 
     @Override
-    public void reason(String reason, Object... args) {
+    public synchronized void reason(String reason, Object... args) {
         tracerCost.start();
         reasonTracer.log(timePoint(), reason, args);
         tracerCost.stop();
     }
 
-    public void record(String name, String value) {
+    public synchronized void record(String name, String value) {
         tracerCost.start();
         varTracer.record(timePoint(), name, value);
         tracerCost.stop();
     }
 
-    public void count(String name, long count) {
+    public synchronized void count(String name, long count) {
         tracerCost.start();
         varTracer.count(timePoint(), name, count);
         tracerCost.stop();

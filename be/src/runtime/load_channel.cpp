@@ -45,9 +45,9 @@
 #include "runtime/load_channel_mgr.h"
 #include "runtime/local_tablets_channel.h"
 #include "runtime/mem_tracker.h"
+#include "testutil/sync_point.h"
 #include "util/compression/block_compression.h"
 #include "util/faststring.h"
-#include "util/lru_cache.h"
 #include "util/runtime_profile.h"
 #include "util/starrocks_metrics.h"
 #include "util/thrift_util.h"
@@ -180,14 +180,17 @@ void LoadChannel::_add_chunk(Chunk* chunk, const MonotonicStopWatch* watch, cons
                 fmt::format("cannot find the tablets channel associated with the key {}", key.to_string()));
         return;
     }
-    bool close_channel;
+    bool close_channel = false;
     channel->add_chunk(chunk, request, response, &close_channel);
-    if (close_channel &&
-        (_should_enable_profile() || (watch != nullptr && watch->elapsed_time() > request.timeout_ms() * 1000000))) {
-        // If close_channel is true, the channel has been removed from _tablets_channels
-        // in TabletsChannel::add_chunk, so there will be no chance to get the channel to
-        // update the profile later. So update the profile here
-        channel->update_profile();
+    if (close_channel) {
+        _remove_tablets_channel(key);
+        if ((_should_enable_profile() ||
+             (watch != nullptr && watch->elapsed_time() > request.timeout_ms() * 1000000))) {
+            // If close_channel is true, the channel is removed from _tablets_channels,
+            // there will be no chance to get the channel to update the profile later.
+            // So update the profile here.
+            channel->update_profile();
+        }
     }
 }
 
@@ -281,11 +284,20 @@ void LoadChannel::add_segment(brpc::Controller* cntl, const PTabletWriterAddSegm
     closure_guard.release();
 }
 
-void LoadChannel::cancel() {
+void LoadChannel::cancel(const std::string& reason) {
+    bool print_cancel_msg = false;
+    DeferOp defer([&]() {
+        if (print_cancel_msg) {
+            LOG(INFO) << "Cancel load channel, txn_id=" << _txn_id << ", load_id=" << print_id(_load_id)
+                      << ", reason=" << reason;
+        }
+    });
     std::lock_guard l(_lock);
     for (auto& it : _tablets_channels) {
         it.second->cancel();
     }
+    print_cancel_msg = !_cancelled.load(std::memory_order_acquire);
+    _cancelled.store(true, std::memory_order_release);
 }
 
 void LoadChannel::abort() {
@@ -305,14 +317,13 @@ void LoadChannel::abort(const TabletsChannelKey& key, const std::vector<int64_t>
     }
 }
 
-void LoadChannel::remove_tablets_channel(const TabletsChannelKey& key) {
+void LoadChannel::_remove_tablets_channel(const TabletsChannelKey& key) {
     std::unique_lock l(_lock);
     _tablets_channels.erase(key);
     if (_tablets_channels.empty()) {
         l.unlock();
         _closed.store(true);
         _load_mgr->remove_load_channel(_load_id);
-        // Do NOT touch |this| since here, it could have been deleted.
     }
 }
 
@@ -462,7 +473,9 @@ void LoadChannel::diagnose(const std::string& remote_ip, const PLoadDiagnoseRequ
 void LoadChannel::get_load_replica_status(const std::string& remote_ip, const PLoadReplicaStatusRequest* request,
                                           PLoadReplicaStatusResult* response) {
     TabletsChannelKey key(request->load_id(), request->sink_id(), request->index_id());
-    auto local_tablets_channel = dynamic_cast<LocalTabletsChannel*>(get_tablets_channel(key).get());
+    auto tablets_channel = get_tablets_channel(key);
+    auto local_tablets_channel = dynamic_cast<LocalTabletsChannel*>(tablets_channel.get());
+    TEST_SYNC_POINT("LoadChannel::get_load_replica_status::after_raw_ptr");
     if (local_tablets_channel == nullptr) {
         for (int64_t tablet_id : request->tablet_ids()) {
             auto replica_status = response->add_replica_statuses();
@@ -499,13 +512,13 @@ Status LoadChannel::_update_and_serialize_profile(std::string* result, bool prin
     ThriftSerializer ser(false, 4096);
     Status st = ser.serialize(&thrift_profile, &len, &buf);
     if (!st.ok()) {
-        LOG(ERROR) << "Failed to serialize LoadChannel profile, load_id: " << _load_id << ", txn_id: " << _txn_id
-                   << ", status: " << st;
+        LOG(ERROR) << "Failed to serialize LoadChannel profile, load_id: " << print_id(_load_id)
+                   << ", txn_id: " << _txn_id << ", status: " << st;
         return Status::InternalError("Failed to serialize profile, error: " + st.to_string());
     }
     COUNTER_UPDATE(_profile_serialized_size, len);
     result->append((char*)buf, len);
-    VLOG(2) << "report profile, load_id: " << _load_id << ", txn_id: " << _txn_id << ", size: " << len;
+    VLOG(2) << "report profile, load_id: " << print_id(_load_id) << ", txn_id: " << _txn_id << ", size: " << len;
     return Status::OK();
 }
 

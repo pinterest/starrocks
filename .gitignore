@@ -113,3 +113,6 @@ build-mac/build_version.cc
 build-mac/cmake_install.cmake
 
 fe/fe-core/pseudo_cluster_*
+contrib/java-udf/target/
+java-extensions/*/bin/
+.codex/

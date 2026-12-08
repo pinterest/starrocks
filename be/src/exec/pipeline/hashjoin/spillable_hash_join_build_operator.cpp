@@ -18,7 +18,6 @@
 #include <memory>
 
 #include "column/column_helper.h"
-#include "column/vectorized_fwd.h"
 #include "common/statusor.h"
 #include "exec/hash_join_components.h"
 #include "exec/hash_join_node.h"
@@ -33,10 +32,12 @@
 #include "gen_cpp/InternalService_types.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/runtime_state.h"
-#include "util/bit_util.h"
 #include "util/defer_op.h"
+#include "util/failpoint/fail_point.h"
 
 namespace starrocks::pipeline {
+
+DEFINE_FAIL_POINT(spill_flush_set_invalid_status);
 
 Status SpillableHashJoinBuildOperator::prepare(RuntimeState* state) {
     RETURN_IF_ERROR(HashJoinBuildOperator::prepare(state));
@@ -99,12 +100,18 @@ Status SpillableHashJoinBuildOperator::set_finishing(RuntimeState* state) {
         return spiller->flush(state, TRACKER_WITH_SPILLER_GUARD(state, spiller));
     };
 
+    _join_builder->ref();
     auto set_call_back_function = [this](RuntimeState* state) {
         auto& spiller = _join_builder->spiller();
         return spiller->set_flush_all_call_back(
-                [this]() {
+                [this, state]() {
+                    auto defer = DeferOp([&]() { _join_builder->unref(state); });
                     _is_finished = true;
                     _join_builder->enter_probe_phase();
+                    FAIL_POINT_TRIGGER_EXECUTE(spill_flush_set_invalid_status, {
+                        _join_builder->spiller()->update_spilled_task_status(
+                                Status::InternalError("spill flush failed"));
+                    });
                     return Status::OK();
                 },
                 state, TRACKER_WITH_SPILLER_GUARD(state, spiller));
@@ -252,7 +259,8 @@ StatusOr<std::function<StatusOr<ChunkPtr>()>> SpillableHashJoinBuildOperator::_c
             _hash_table_iterate_idx++;
             for (; _hash_table_iterate_idx < _hash_tables.size(); _hash_table_iterate_idx++) {
                 auto build_chunk = _hash_tables[_hash_table_iterate_idx]->get_build_chunk();
-                if (build_chunk->num_rows() > 0) {
+                // Every build chunk has a dummy row at index 0. Skip partitions that have no real build rows.
+                if (build_chunk->num_rows() > kHashJoinKeyColumnOffset) {
                     _hash_table_build_chunk_slice.reset(build_chunk);
                     _hash_table_build_chunk_slice.skip(kHashJoinKeyColumnOffset);
                     break;

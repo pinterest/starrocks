@@ -19,6 +19,7 @@ import com.starrocks.common.FeConstants;
 import com.starrocks.planner.OlapScanNode;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.optimizer.rule.tree.lowcardinality.DecodeCollector;
+import com.starrocks.sql.optimizer.rule.tree.lowcardinality.DecodeInfo;
 import com.starrocks.sql.optimizer.statistics.IDictManager;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.utframe.StarRocksAssert;
@@ -165,12 +166,37 @@ public class LowCardinalityTest2 extends PlanTestBase {
                 "\"compression\" = \"LZ4\"\n" +
                 ");");
 
+        starRocksAssert.withTable("CREATE TABLE `low_card_t3` (\n" +
+                "  `d_date` date ,\n" +
+                "  `c_user` varchar(50) ,\n" +
+                "  `c_dept` varchar(50) ,\n" +
+                "  `c_par` varchar(50) ,\n" +
+                "  `c_nodevalue` varchar(50) ,\n" +
+                "  `c_brokername` varchar(50) ,\n" +
+                "  `f_asset` decimal128(20, 5) ,\n" +
+                "  `f_asset_zb` decimal128(20, 5) ,\n" +
+                "  `f_managerfee` decimal128(20, 5) ,\n" +
+                "  `fee_zb` decimal128(20, 5) ,\n" +
+                "  `cpc` int(11) \n" +
+                ") ENGINE=OLAP \n" +
+                "DUPLICATE KEY(`d_date`, `c_user`, `c_dept`, `c_par`)\n" +
+                "COMMENT \"OLAP\"\n" +
+                "DISTRIBUTED BY HASH(`d_date`, `c_user`, `c_dept`, `c_par`) BUCKETS 16 \n" +
+                "PROPERTIES (\n" +
+                "\"replication_num\" = \"1\",\n" +
+                "\"in_memory\" = \"false\",\n" +
+                "\"storage_format\" = \"DEFAULT\",\n" +
+                "\"enable_persistent_index\" = \"true\",\n" +
+                "\"compression\" = \"LZ4\"\n" +
+                ");");
+
         FeConstants.USE_MOCK_DICT_MANAGER = true;
         connectContext.getSessionVariable().setSqlMode(2);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
         connectContext.getSessionVariable().setCboCteReuse(false);
         connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
         connectContext.getSessionVariable().setEnableEliminateAgg(false);
+        connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(false);
     }
 
     @AfterAll
@@ -1155,15 +1181,15 @@ public class LowCardinalityTest2 extends PlanTestBase {
                 "        union select 1,2\n" +
                 "    ) sys";
         plan = getFragmentPlan(sql);
-        assertContains(plan, plan, "  20:AGGREGATE (update serialize)\n" +
-                "  |  STREAMING\n" +
-                "  |  group by: 30: S_ADDRESS, 31: S_COMMENT\n" +
-                "  |  \n" +
-                "  0:UNION\n" +
-                "  |  \n" +
-                "  |----19:EXCHANGE\n" +
-                "  |    \n" +
-                "  16:EXCHANGE");
+        assertContains(plan, plan, "  20:AGGREGATE (update serialize)\n"
+                + "  |  STREAMING\n"
+                + "  |  group by: 32: cast, 33: cast\n"
+                + "  |  \n"
+                + "  0:UNION\n"
+                + "  |  \n"
+                + "  |----19:EXCHANGE\n"
+                + "  |    \n"
+                + "  16:EXCHANGE");
         assertContains(plan, plan, "Decode");
         plan = getThriftPlan(sql);
         assertNotContains(plan.split("\n")[1], "query_global_dicts");
@@ -1202,6 +1228,21 @@ public class LowCardinalityTest2 extends PlanTestBase {
         } finally {
             FeConstants.runningUnitTest = false;
         }
+    }
+
+    @Test
+    public void testNestedNullSensitiveDictKeepsIntermediate() throws Exception {
+        // A NULL-sensitive outer expression (IS NULL) over a derived dict (the inner CASE result)
+        // must keep the intermediate dict instead of being flattened through the child define.
+        // Flattening would drop the derived dict's synthetic NULL code and the query would fail at
+        // runtime with "Dict Decode failed, Dict can't take cover all key".
+        String sql = "select distinct case when subq.x is null then '-' else subq.x end as x "
+                + "from (select distinct case when S_ADDRESS = 'a' then 'A' else 'B' end as x "
+                + "from supplier_nullable) subq";
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "if(<place-holder> = 'a', 'A', 'B')");
+        assertContains(plan, "if(<place-holder> IS NULL, '-', <place-holder>)");
+        assertNotContains(plan, "if(if(");
     }
 
     @Test
@@ -1615,8 +1656,8 @@ public class LowCardinalityTest2 extends PlanTestBase {
         String plan;
         sql = "select t1a from test_all_type group by t1a union all select v4 from t1 where false";
         plan = getFragmentPlan(sql);
-        Assertions.assertTrue(plan.contains("  2:Project\n" +
-                "  |  <slot 15> : DictDecode(16: t1a, [<place-holder>])"), plan);
+        Assertions.assertTrue(plan.contains("  2:Project\n"
+                + "  |  <slot 16> : DictDecode(17: t1a, [<place-holder>])"), plan);
 
         // COW Case
         sql = "SELECT 'all', 'allx' where 1 = 2 union all select distinct S_ADDRESS, S_ADDRESS from supplier;";
@@ -1630,20 +1671,20 @@ public class LowCardinalityTest2 extends PlanTestBase {
         sql = "SELECT 'all', 'all', 'all', 'all' where 1 = 2 union all " +
                 "select distinct S_ADDRESS, S_SUPPKEY + 1, S_SUPPKEY + 1, S_ADDRESS + 1 from supplier;";
         plan = getFragmentPlan(sql);
-        assertContains(plan, "  3:Project\n" +
-                "  |  <slot 20> : DictDecode(24: S_ADDRESS, [<place-holder>])\n" +
-                "  |  <slot 21> : 25: cast\n" +
-                "  |  <slot 22> : CAST(15: expr AS VARCHAR)\n" +
-                "  |  <slot 23> : CAST(DictDecode(24: S_ADDRESS, [CAST(<place-holder> AS DOUBLE)]) + 1.0 AS VARCHAR)\n" +
-                "  |  common expressions:\n" +
-                "  |  <slot 25> : CAST(15: expr AS VARCHAR)\n" +
-                "  |  \n" +
-                "  2:AGGREGATE (update finalize)\n" +
-                "  |  group by: 24: S_ADDRESS, 15: expr\n" +
-                "  |  \n" +
-                "  1:Project\n" +
-                "  |  <slot 15> : CAST(7: S_SUPPKEY AS BIGINT) + 1\n" +
-                "  |  <slot 24> : 24: S_ADDRESS");
+        assertContains(plan, "  3:Project\n"
+                + "  |  <slot 20> : DictDecode(24: S_ADDRESS, [<place-holder>])\n"
+                + "  |  <slot 21> : 25: cast\n"
+                + "  |  <slot 22> : CAST(14: expr AS VARCHAR)\n"
+                + "  |  <slot 23> : CAST(DictDecode(24: S_ADDRESS, [CAST(<place-holder> AS DOUBLE)]) + 1.0 AS VARCHAR)\n"
+                + "  |  common expressions:\n"
+                + "  |  <slot 25> : CAST(14: expr AS VARCHAR)\n"
+                + "  |  \n"
+                + "  2:AGGREGATE (update finalize)\n"
+                + "  |  group by: 24: S_ADDRESS, 14: expr\n"
+                + "  |  \n"
+                + "  1:Project\n"
+                + "  |  <slot 14> : CAST(6: S_SUPPKEY AS BIGINT) + 1\n"
+                + "  |  <slot 24> : 24: S_ADDRESS");
 
     }
 
@@ -2332,5 +2373,234 @@ public class LowCardinalityTest2 extends PlanTestBase {
                 "  |  order by: [12: S_ADDRESS, INT, false] ASC\n" +
                 "  |  window: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\n" +
                 "  |  cardinality: 1");
+    }
+
+    @Test
+    public void testPartitionTopNPartitionByDecodedColumnKeepsStringRef() throws Exception {
+        boolean enablePipelineEngine = connectContext.getSessionVariable().isEnablePipelineEngine();
+        starRocksAssert.withTable("CREATE TABLE `topn_decoded_fact` (\n" +
+                "  `id` bigint NOT NULL,\n" +
+                "  `pid` bigint,\n" +
+                "  `s` varchar(128),\n" +
+                "  `ts` datetime\n" +
+                ") ENGINE=OLAP DUPLICATE KEY(`id`) DISTRIBUTED BY HASH(`id`) BUCKETS 16\n" +
+                "PROPERTIES (\"replication_num\" = \"1\")");
+        starRocksAssert.withTable("CREATE TABLE `topn_decoded_map` (\n" +
+                "  `id` bigint NOT NULL,\n" +
+                "  `pid` bigint,\n" +
+                "  `m` varchar(128)\n" +
+                ") ENGINE=OLAP DUPLICATE KEY(`id`) DISTRIBUTED BY HASH(`id`) BUCKETS 16\n" +
+                "PROPERTIES (\"replication_num\" = \"1\")");
+        try {
+            connectContext.getSessionVariable().setEnablePipelineEngine(true);
+            // The inner window consumes `s` in dict form, so its Decode sits below the join.
+            // The outer ranking-window filter becomes a PARTITION-TOP-N above the join whose
+            // partition-by column must keep the string ref of `s` — rewriting it to the dict
+            // ref would reference a slot already pruned below (slot_id not found on BE).
+            String sql = "SELECT m, rn FROM (\n" +
+                    "  SELECT t.s, r.m,\n" +
+                    "         row_number() over (partition by t.s order by t.s) rn\n" +
+                    "  FROM (\n" +
+                    "    SELECT pid, s FROM (\n" +
+                    "      SELECT pid, s, row_number() over (partition by s order by ts) rn2\n" +
+                    "      FROM topn_decoded_fact\n" +
+                    "    ) x WHERE rn2 = 1\n" +
+                    "  ) t\n" +
+                    "  LEFT JOIN topn_decoded_map r ON r.pid = t.pid\n" +
+                    ") y WHERE rn = 1";
+            String plan = getVerboseExplain(sql);
+            Assertions.assertEquals(2, plan.split("PARTITION-TOP-N", -1).length - 1, plan);
+            // on branch-3.5 the inner window's Decode sits below the join, so `s` arrives
+            // at the outer window already decoded; the outer PARTITION-TOP-N and ANALYTIC
+            // must keep the string ref — a partition-by referencing the dict ref already
+            // decoded below would fail on BE with "slot_id not found"
+            assertContains(plan, "  11:PARTITION-TOP-N\n" +
+                    "  |  partition by: [3: s, VARCHAR(128), true]");
+            assertContains(plan, "  14:ANALYTIC\n" +
+                    "  |  functions: [, row_number[(); args: ; result: BIGINT; " +
+                    "args nullable: false; result nullable: true], ]\n" +
+                    "  |  partition by: [3: s, VARCHAR(128), true]");
+            // the inner PARTITION-TOP-N still consumes `s` in dict form and keeps the dict ref
+            assertContains(plan, "  1:PARTITION-TOP-N\n" +
+                    "  |  partition by: [10: s, INT, true]");
+
+            // lead() with a non-null default disables the dict form of `s` below the join,
+            // so `s` arrives at the outer PARTITION-TOP-N already decoded; its partition-by
+            // must keep the string ref — the dict slot no longer exists at that point and
+            // referencing it fails on BE with "slot_id not found"
+            String decodedSql = "SELECT m, rn FROM (\n" +
+                    "  SELECT t.s, r.m,\n" +
+                    "         row_number() over (partition by t.s order by t.s) rn\n" +
+                    "  FROM (\n" +
+                    "    SELECT pid, s FROM (\n" +
+                    "      SELECT pid, s, lead(s, 1, 'NONE') over (partition by pid order by ts) nxt\n" +
+                    "      FROM topn_decoded_fact\n" +
+                    "    ) x WHERE nxt != 'ZZZ'\n" +
+                    "  ) t\n" +
+                    "  LEFT JOIN topn_decoded_map r ON r.pid = t.pid\n" +
+                    ") y WHERE rn = 1";
+            String decodedPlan = getVerboseExplain(decodedSql);
+            int topnIdx = decodedPlan.indexOf("PARTITION-TOP-N");
+            Assertions.assertTrue(topnIdx > 0, decodedPlan);
+            String topnSection = decodedPlan.substring(topnIdx,
+                    decodedPlan.indexOf("order by", topnIdx));
+            Assertions.assertTrue(topnSection.contains(": s, VARCHAR"), decodedPlan);
+            Assertions.assertFalse(topnSection.contains(": s, INT"), decodedPlan);
+        } finally {
+            connectContext.getSessionVariable().setEnablePipelineEngine(enablePipelineEngine);
+        }
+    }
+
+    @Test
+    public void testShuffleJoinWithDistributionCheck() throws Exception {
+        FeConstants.runningUnitTest = true;
+        try {
+            String sql;
+            String plan;
+
+            // Test case 1: Shuffle join where the join column appears in parent node's output
+            sql = "SELECT max(t1.c_user) FROM low_card_t1 t1 " +
+                    "JOIN [shuffle] low_card_t1 t2 ON t1.c_user = t2.c_user";
+            plan = getVerboseExplain(sql);
+            // The join should use original VARCHAR columns, not dictionary-encoded INT columns
+            assertContains(plan, "equal join conjunct: [2: c_user, VARCHAR, true] = [13: c_user, VARCHAR, true]");
+            // No Global Dict Exprs because c_user is disabled for shuffle join
+            assertNotContains(plan, "Global Dict Exprs:");
+
+            // Test case 2: Shuffle join with multiple join columns in parent node's output
+            sql = "SELECT COUNT(1) FROM low_card_t1 t1 " +
+                    "JOIN [shuffle] low_card_t1 t2 ON t1.c_user = t2.c_user AND t1.c_dept = t2.c_dept";
+            plan = getVerboseExplain(sql);
+            assertContains(plan, "equal join conjunct: [2: c_user, VARCHAR, true] = [13: c_user, VARCHAR, true]");
+            assertContains(plan, "equal join conjunct: [3: c_dept, VARCHAR, true] = [14: c_dept, VARCHAR, true]");
+            assertNotContains(plan, "Global Dict Exprs:");
+
+            // Test case 3: Mixed scenario - shuffle join on c_user, but aggregate on c_dept
+            // c_user should NOT use dictionary (shuffle join column)
+            // c_dept SHOULD use dictionary (not involved in shuffle join)
+            sql = "SELECT MIN(t1.c_dept), MAX(t2.c_dept) FROM low_card_t1 t1 " +
+                    "JOIN [shuffle] low_card_t1 t2 ON t1.c_user = t2.c_user";
+            plan = getVerboseExplain(sql);
+            // c_user should use VARCHAR (shuffle join column)
+            assertContains(plan, "equal join conjunct: [2: c_user, VARCHAR, true] = [13: c_user, VARCHAR, true]");
+            assertContains(plan, "  9:Decode\n" +
+                    "  |  <dict id 27> : <string id 23>\n" +
+                    "  |  <dict id 28> : <string id 24>\n" +
+                    "  |  cardinality: 1\n" +
+                    "  |  \n" +
+                    "  8:AGGREGATE (merge finalize)\n" +
+                    "  |  aggregate: min[([27: min, INT, true]); args: INT; result: INT; " +
+                    "args nullable: true; result nullable: true], max[([28: max, INT, true]); " +
+                    "args: INT; result: INT; args nullable: true; result nullable: true]\n" +
+                    "  |  cardinality: 1\n" +
+                    "  |  \n" +
+                    "  7:EXCHANGE\n" +
+                    "     distribution type: GATHER\n" +
+                    "     cardinality: 1");
+
+            //Test case 4: context.outputStringColumns.isEmpty() is true for visitPhysicalJoin
+            sql = "SELECT t2.c_user, t4.c_dept FROM (select * from (select c_dept, c_user, first_value(c_user) " +
+                    "over(partition by c_user,c_dept order by c_dept) as rz from low_card_t3) t1 " +
+                    "where rz = '1') t2" +
+                    " JOIN [shuffle] (select * from (select c_dept, c_user, " +
+                    "first_value(c_user) over(partition by c_user,c_dept order by c_dept) as rnz " +
+                    "from low_card_t1) t3 where rnz = '1') t4 ON t2.c_user = t4.c_user and t2.c_dept = t4.c_dept;";
+            plan = getVerboseExplain(sql);
+            // Verify the execution plan don't contains Global Dict Exprs
+            assertNotContains(plan, "Global Dict Exprs:");
+            assertContains(plan, "  13:Project\n" +
+                    "  |  output columns:\n" +
+                    "  |  2 <-> [2: c_user, VARCHAR, true]\n" +
+                    "  |  15 <-> [15: c_dept, VARCHAR, true]\n" +
+                    "  |  cardinality: 1\n" +
+                    "  |  \n" +
+                    "  12:HASH JOIN\n" +
+                    "  |  join op: INNER JOIN (BUCKET_SHUFFLE(S))\n" +
+                    "  |  equal join conjunct: [2: c_user, VARCHAR, true] = [14: c_user, VARCHAR, true]\n" +
+                    "  |  equal join conjunct: [3: c_dept, VARCHAR, true] = [15: c_dept, VARCHAR, true]\n" +
+                    "  |  build runtime filters:\n" +
+                    "  |  - filter_id = 0, build_expr = (14: c_user), remote = false\n" +
+                    "  |  - filter_id = 1, build_expr = (15: c_dept), remote = false\n" +
+                    "  |  output columns: 2, 15\n" +
+                    "  |  cardinality: 1\n" +
+                    "  |  \n" +
+                    "  |----11:Project\n" +
+                    "  |    |  output columns:\n" +
+                    "  |    |  14 <-> [14: c_user, VARCHAR, true]\n" +
+                    "  |    |  15 <-> [15: c_dept, VARCHAR, true]\n" +
+                    "  |    |  cardinality: 1\n" +
+                    "  |    |  \n" +
+                    "  |    10:SELECT\n" +
+                    "  |    |  predicates: 24: first_value(14: c_user) = '1'\n" +
+                    "  |    |  cardinality: 1\n" +
+                    "  |    |  \n" +
+                    "  |    9:ANALYTIC\n" +
+                    "  |    |  functions: [, first_value[([14: c_user, VARCHAR, true]); args: VARCHAR; " +
+                    "result: VARCHAR; args nullable: true; result nullable: true], ]\n" +
+                    "  |    |  partition by: [14: c_user, VARCHAR, true], [15: c_dept, VARCHAR, true]\n" +
+                    "  |    |  order by: [15: c_dept, VARCHAR, true] ASC\n" +
+                    "  |    |  window: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\n" +
+                    "  |    |  cardinality: 1\n" +
+                    "  |    |  \n" +
+                    "  |    8:SORT\n" +
+                    "  |    |  order by: [14, VARCHAR, true] ASC, [15, VARCHAR, true] ASC\n" +
+                    "  |    |  analytic partition by: [14: c_user, VARCHAR, true], [15: c_dept, VARCHAR, true]\n" +
+                    "  |    |  offset: 0\n" +
+                    "  |    |  cardinality: 1\n" +
+                    "  |    |  \n" +
+                    "  |    7:EXCHANGE\n" +
+                    "  |       distribution type: SHUFFLE\n" +
+                    "  |       partition exprs: [14: c_user, VARCHAR, true], [15: c_dept, VARCHAR, true]\n" +
+                    "  |       cardinality: 1\n" +
+                    "  |    \n" +
+                    "  5:Project\n" +
+                    "  |  output columns:\n" +
+                    "  |  2 <-> [2: c_user, VARCHAR, true]\n" +
+                    "  |  3 <-> [3: c_dept, VARCHAR, true]\n" +
+                    "  |  cardinality: 1\n" +
+                    "  |  \n" +
+                    "  4:SELECT\n" +
+                    "  |  predicates: 12: first_value(2: c_user) = '1'\n" +
+                    "  |  cardinality: 1\n" +
+                    "  |  \n" +
+                    "  3:ANALYTIC\n" +
+                    "  |  functions: [, first_value[([2: c_user, VARCHAR, true]); args: VARCHAR; " +
+                    "result: VARCHAR; args nullable: true; result nullable: true], ]\n" +
+                    "  |  partition by: [2: c_user, VARCHAR, true], [3: c_dept, VARCHAR, true]\n" +
+                    "  |  order by: [3: c_dept, VARCHAR, true] ASC\n" +
+                    "  |  window: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\n" +
+                    "  |  cardinality: 1\n" +
+                    "  |  \n" +
+                    "  2:SORT\n" +
+                    "  |  order by: [2, VARCHAR, true] ASC, [3, VARCHAR, true] ASC\n" +
+                    "  |  analytic partition by: [2: c_user, VARCHAR, true], [3: c_dept, VARCHAR, true]\n" +
+                    "  |  offset: 0\n" +
+                    "  |  cardinality: 1\n" +
+                    "  |  probe runtime filters:\n" +
+                    "  |  - filter_id = 0, probe_expr = (2: c_user)\n" +
+                    "  |  - filter_id = 1, probe_expr = (3: c_dept)\n" +
+                    "  |  \n" +
+                    "  1:EXCHANGE\n" +
+                    "     distribution type: SHUFFLE\n" +
+                    "     partition exprs: [2: c_user, VARCHAR, true], [3: c_dept, VARCHAR, true]\n" +
+                    "     cardinality: 1");
+            
+        } finally {
+            FeConstants.runningUnitTest = false;
+        }
+    }
+
+    @Test
+    public void testCreateDecodeInfoDoesNotReturnSharedMutableSingleton() {
+        DecodeInfo empty1 = DecodeInfo.create();
+        DecodeInfo empty2 = DecodeInfo.create();
+
+        DecodeInfo d1 = empty1.createDecodeInfo();
+        d1.getDecodeStringColumns().union(new com.starrocks.sql.optimizer.base.ColumnRefSet(1));
+
+        DecodeInfo d2 = empty2.createDecodeInfo();
+        Assertions.assertTrue(d2.getOutputStringColumns().isEmpty());
+        Assertions.assertTrue(d2.getInputStringColumns().isEmpty());
+        Assertions.assertTrue(d2.getDecodeStringColumns().isEmpty());
     }
 }

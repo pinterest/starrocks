@@ -1,10 +1,12 @@
 #include <optional>
+#include <string_view>
 #include <utility>
 
 #include "exprs/expr.h"
 #include "exprs/expr_context.h"
 #include "roaring/roaring.hh"
 #include "storage/column_predicate.h"
+#include "storage/index/inverted/inverted_index_common.h"
 #include "storage/olap_common.h"
 #include "storage/types.h"
 
@@ -100,6 +102,8 @@ private:
     mutable std::optional<roaring::Roaring> _inverted_index_bitmap;
     mutable const std::vector<rowid_t>* _evaluate_rowids = nullptr;
 };
+
+std::optional<InvertedIndexQueryType> choose_inverted_index_query_type(bool valid_like, std::string_view pattern);
 
 class ColumnTruePredicate final : public ColumnPredicate {
 public:

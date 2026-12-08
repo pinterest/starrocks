@@ -29,7 +29,7 @@ Status WaitSourceOperator::prepare(RuntimeState* state) {
     _wait_context->observable->attach_source_observer(state, observer());
     if (state->enable_event_scheduler()) {
         auto fragment_ctx = state->fragment_ctx();
-        auto timer = std::make_unique<RFScanWaitTimeout>(fragment_ctx);
+        auto timer = std::make_shared<RFScanWaitTimeout>(fragment_ctx);
         timer->add_observer(state, observer());
         _wait_timer_task = std::move(timer);
         timespec abstime = butil::microseconds_to_timespec(butil::gettimeofday_us());
@@ -46,7 +46,7 @@ WaitSourceOperator::~WaitSourceOperator() {
 
 void WaitSourceOperator::close(RuntimeState* state) {
     if (_wait_timer_task != nullptr) {
-        state->fragment_ctx()->pipeline_timer()->unschedule(_wait_timer_task.get());
+        _wait_timer_task->unschedule_and_wait(state->fragment_ctx()->pipeline_timer());
         _wait_timer_task = nullptr;
     }
 }

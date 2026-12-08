@@ -254,20 +254,20 @@ class ColumnUsageTest extends PlanTestBase {
             List<StatisticsCollectJob> collectJobs = StatisticsCollectJobFactory.buildStatisticsCollectJob(analyzeJob);
             Assertions.assertEquals(1, collectJobs.size());
             StatisticsCollectJob job0 = collectJobs.get(0);
-            Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, job0.getAnalyzeType());
-            Assertions.assertEquals(List.of("v1", "v2", "v3"), job0.getColumnNames());
+            Assertions.assertEquals(StatsConstants.AnalyzeType.FULL, job0.getAnalyzeType());
+            Assertions.assertEquals(List.of("v1"), job0.getColumnNames());
             Config.statistic_auto_collect_small_table_size = defaultSmallTableSize;
             Config.statistic_auto_collect_max_predicate_column_size_on_sample_strategy = defaultPredicateColumnSize;
         }
     }
 
     @Test
-    public void testColumnUsagePersist() {
+    public void testColumnUsagePersist() throws MetaNotFoundException {
         // invalid column
         {
             String json = "{\"data\": [\"fe_id\", 1, 1, 1, \"NORMAL\", \"2025-01-01 00:00:00\", \"2025-01-01 " +
                     "00:00:00\"]}";
-            Assertions.assertThrows(IllegalStateException.class,
+            Assertions.assertThrows(MetaNotFoundException.class,
                     () -> PredicateColumnsStorage.ColumnUsageJsonRecord.fromJson(json));
         }
 

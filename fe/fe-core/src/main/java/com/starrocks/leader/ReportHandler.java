@@ -133,6 +133,7 @@ import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TException;
 
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -167,8 +168,8 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
             for (Map<Long, ReportTask> taskMap : pendingTaskMap.values()) {
                 count += taskMap.size();
             }
-            return ImmutableMap.of("PendingTask", count,
-                    "ReportQueue", (long) reportQueue.size());
+            long queueSize = (long) reportQueue.size() + (long) resourceReportQueue.size();
+            return ImmutableMap.of("PendingTask", count, "ReportQueue", queueSize);
         }
     }
 
@@ -187,13 +188,24 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
      */
     private static final long MAX_REPORT_HANDLING_TIME_LOGGING_THRESHOLD_MS = 3000;
 
+    // Max time deleteFromMeta holds the table write lock before yielding it (release + re-acquire),
+    // so a long delete walk does not block other operations on the same table. Non-final so tests
+    // can force the periodic relock path.
+    @VisibleForTesting
+    protected static long maxDbWLockHoldingTimeMs = 1000L;
+
     private static final Logger LOG = LogManager.getLogger(ReportHandler.class);
+    private static final Set<ReportType> RESOURCE_REPORT_TYPES =
+            EnumSet.of(ReportType.RESOURCE_GROUP_REPORT, ReportType.RESOURCE_USAGE_REPORT);
 
     private final BlockingQueue<Pair<Long, ReportType>> reportQueue = Queues.newLinkedBlockingQueue();
+    private final BlockingQueue<Pair<Long, ReportType>> resourceReportQueue = Queues.newLinkedBlockingQueue();
 
     private final Map<ReportType, Map<Long, ReportTask>> pendingTaskMap = Maps.newHashMap();
 
     private final ReadWriteLock lock = new ReentrantReadWriteLock();
+
+    private final Daemon resourceReportDaemon = new ResourceReportDaemon();
 
     /**
      * Record the mapping of <tablet id, backend id> to the to be dropped time of tablet.
@@ -345,7 +357,8 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
         } catch (Exception e) {
             tStatus.setStatus_code(TStatusCode.INTERNAL_ERROR);
             List<String> errorMsgs = Lists.newArrayList();
-            errorMsgs.add("failed to put report task to queue. queue size: " + reportQueue.size());
+            errorMsgs.add(String.format("failed to put report task to queue. queue size: %s, resource usage queue size: %s",
+                    reportQueue.size(), resourceReportQueue.size()));
             errorMsgs.add("err: " + e.getMessage());
             tStatus.setError_msgs(errorMsgs);
 
@@ -353,8 +366,8 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
             return result;
         }
 
-        LOG.debug("report received from be/computeNode {}. type: {}, current queue size: {}",
-                beId, reportType, reportQueue.size());
+        LOG.debug("report received from be/computeNode {}. type: {}, current queue size: {}, resource usage queue size: {}",
+                beId, reportType, reportQueue.size(), resourceReportQueue.size());
         return result;
     }
 
@@ -371,14 +384,20 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
             if (!pendingTaskMap.containsKey(reportTask.type)) {
                 throw new Exception("Unknown report task type" + reportTask.toString());
             }
-            ReportTask oldTask = pendingTaskMap.get(reportTask.type).get(reportTask.beId);
+            Map<Long, ReportTask> pendingTasks = pendingTaskMap.get(reportTask.type);
+            ReportTask oldTask = pendingTasks.get(reportTask.beId);
             if (oldTask == null) {
-                reportQueue.put(Pair.create(reportTask.beId, reportTask.type));
+                BlockingQueue<Pair<Long, ReportType>> targetQueue = getQueueByType(reportTask.type);
+                targetQueue.put(Pair.create(reportTask.beId, reportTask.type));
             } else {
                 LOG.info("update be {} report task, type: {}", oldTask.beId, oldTask.type);
             }
-            pendingTaskMap.get(reportTask.type).put(reportTask.beId, reportTask);
+            pendingTasks.put(reportTask.beId, reportTask);
         }
+    }
+
+    private BlockingQueue<Pair<Long, ReportType>> getQueueByType(ReportType reportType) {
+        return RESOURCE_REPORT_TYPES.contains(reportType) ? resourceReportQueue : reportQueue;
     }
 
     private Map<Long, TTablet> buildTabletMap(List<TTablet> tabletList) {
@@ -393,7 +412,7 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
         return tabletMap;
     }
 
-    private class ReportTask extends LeaderTask {
+    private static class ReportTask extends LeaderTask {
 
         public long beId;
         public ReportType type;
@@ -463,10 +482,11 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
         HashMap<Long, TStorageMedium> storageMediumMap =
                 GlobalStateMgr.getCurrentState().getLocalMetastore().getPartitionIdToStorageMediumMap();
 
+        // (db id, table id) -> tablet id
+        ListMultimap<Pair<Long, Long>, Long> tabletSyncMap = ArrayListMultimap.create();
         // db id -> tablet id
-        ListMultimap<Long, Long> tabletSyncMap = ArrayListMultimap.create();
-        // db id -> tablet id
-        ListMultimap<Long, Long> tabletDeleteFromMeta = ArrayListMultimap.create();
+        // (dbId, tableId) -> tabletIds, so deletion can lock a single table at a time.
+        Table<Long, Long, List<Long>> tabletDeleteFromMeta = HashBasedTable.create();
         // tablet ids which schema hash is valid
         Set<Long> foundTabletsWithValidSchema = new HashSet<Long>();
         // tablet ids which schema hash is invalid
@@ -553,8 +573,8 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
 
     public static void tabletReport(long backendId, Map<Long, TTablet> backendTablets,
                                     final HashMap<Long, TStorageMedium> storageMediumMap,
-                                    ListMultimap<Long, Long> tabletSyncMap,
-                                    ListMultimap<Long, Long> tabletDeleteFromMeta,
+                                    ListMultimap<Pair<Long, Long>, Long> tabletSyncMap,
+                                    Table<Long, Long, List<Long>> tabletDeleteFromMeta,
                                     Set<Long> foundTabletsWithValidSchema,
                                     Map<Long, TTabletInfo> foundTabletsWithInvalidSchema,
                                     ListMultimap<TStorageMedium, Long> tabletMigrationMap,
@@ -610,7 +630,7 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
                             // 1. (intersection)
                             if (needSync(replica, backendTabletInfo)) {
                                 // need sync
-                                tabletSyncMap.put(tabletMeta.getDbId(), tabletId);
+                                tabletSyncMap.put(Pair.create(tabletMeta.getDbId(), tabletMeta.getTableId()), tabletId);
                             }
 
                             // check and set path,
@@ -649,6 +669,25 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
                             PhysicalPartition physicalPartition = olapTable.getPhysicalPartition(physicalPartitionId);
                             if (physicalPartition == null) {
                                 continue;
+                            }
+
+                            // A replica can end up with a permanent hole in its version chain that normal publish
+                            // can never fill (BE keeps reporting version_miss with a frozen continuous version).
+                            // Route it into the existing recovery path so it is marked bad and cloned. Skip restore
+                            // tables, like needRecover above (here olapTable is already resolved, so check directly).
+                            if (olapTable.getState() != OlapTable.OlapTableState.RESTORE) {
+                                MaterializedIndex materializedIndex = physicalPartition.getIndex(tabletMeta.getIndexId());
+                                LocalTablet localTablet = materializedIndex == null
+                                        ? null : (LocalTablet) materializedIndex.getTablet(tabletId);
+                                if (localTablet != null && needRecoverVersionMiss(olapTable, localTablet, replica,
+                                        physicalPartition.getVisibleVersion(), backendTabletInfo)) {
+                                    LOG.warn("replica {} of tablet {} on backend {} misses version persistently and "
+                                                    + "cannot self-heal, mark it for recovery. replica in FE: {}, "
+                                                    + "report version {}, partition visible version {}",
+                                            replica.getId(), tabletId, backendId, replica,
+                                            backendTabletInfo.getVersion(), physicalPartition.getVisibleVersion());
+                                    tabletRecoveryMap.put(tabletMeta.getDbId(), tabletId);
+                                }
                             }
 
                             TStorageMedium storageMedium = storageMediumMap.get(physicalPartition.getParentId());
@@ -735,7 +774,12 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
                     // 2. (meta - be)
                     // may need delete from meta
                     LOG.debug("backend[{}] does not report tablet[{}-{}]", backendId, tabletId, tabletMeta);
-                    tabletDeleteFromMeta.put(tabletMeta.getDbId(), tabletId);
+                    List<Long> tabletIds = tabletDeleteFromMeta.get(tabletMeta.getDbId(), tabletMeta.getTableId());
+                    if (tabletIds == null) {
+                        tabletIds = Lists.newArrayList();
+                        tabletDeleteFromMeta.put(tabletMeta.getDbId(), tabletMeta.getTableId(), tabletIds);
+                    }
+                    tabletIds.add(tabletId);
                 }
             } // end for replicaMetaWithBackend
         } finally {
@@ -746,7 +790,8 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
         LOG.info("finished to do tablet diff with backend[{}]. sync: {}. metaDel: {}. foundValid: {}. foundInvalid: {}."
                         + " migration: {}. found invalid transactions {}. found republish transactions {} "
                         + " cost: {} ms", backendId, tabletSyncMap.size(),
-                tabletDeleteFromMeta.size(), foundTabletsWithValidSchema.size(), foundTabletsWithInvalidSchema.size(),
+                tabletDeleteFromMeta.values().stream().mapToInt(List::size).sum(),
+                foundTabletsWithValidSchema.size(), foundTabletsWithInvalidSchema.size(),
                 tabletMigrationMap.size(), transactionsToClear.size(), transactionsToPublish.size(), (end - start));
     }
 
@@ -823,6 +868,95 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
 
         // lastReportVersion should be increased monotonically.
         return backendTabletInfo.getVersion() < replicaInFe.getLastReportVersion();
+    }
+
+    /**
+     * Detect a replica that is stuck with a permanent hole in its version chain. This happens when a clone
+     * races with publish so a middle version is skipped while later versions keep landing: BE reports
+     * version_miss=true and its reported version (max_continuous_version) stays frozen below the partition's
+     * visible version. Such a replica can never catch up through normal publish, so it must be repaired by a
+     * clone. We route it through the same recovery path as a bad replica (handleRecoverTablet -> setBad), which
+     * removes it from query routing and write-target selection and lets TabletScheduler clone a fresh copy.
+     *
+     * <p>The detection is deliberately conservative: it only fires once the same below-visible continuous
+     * version has been reported with version_miss on two consecutive reports (so a transient out-of-order
+     * publish that fills quickly is not mistaken for a stuck hole), and only when another replica is
+     * genuinely caught up to act as query/clone source, so the tablet is never stranded (single-replica
+     * tablets are skipped). PK, colocate and restore tablets are excluded.
+     *
+     * <p>This method also maintains the replica's version-miss debounce baseline as a side effect, so it must
+     * be called for every (non-restore) report of a normal tablet, including healthy ones, to reset it.
+     */
+    private static boolean needRecoverVersionMiss(OlapTable olapTable, LocalTablet tablet, Replica replica,
+                                                  long visibleVersion, TTabletInfo backendTabletInfo) {
+        // Unconditional filters first: these replicas are never recovered by this path, so return before
+        // touching the debounce baseline below (no needless getter/setter).
+        if (replica.getState() != ReplicaState.NORMAL || replica.isBad()) {
+            return false;
+        }
+        // Replicas reported as unusable (used==false) are already handled by needRecover().
+        if (backendTabletInfo.isSetUsed() && !backendTabletInfo.isUsed()) {
+            return false;
+        }
+        // Primary-key tablets recover version errors through their own is_error_state path.
+        if (olapTable.getKeysType() == KeysType.PRIMARY_KEYS) {
+            return false;
+        }
+        // Colocate bad replicas take a different scheduler route (COLOCATE_REDUNDANT force-drop), out of
+        // scope for this fix. Checked last among the filters since it takes a global read lock.
+        if (GlobalStateMgr.getCurrentState().getColocateTableIndex().isColocateTable(olapTable.getId())) {
+            return false;
+        }
+
+        // A version hole below the visible version that normal publish has not filled. Confirm it persists
+        // across two consecutive reports: the baseline holds the previous such report's continuous version,
+        // and is reset whenever the replica is not in this state, so a prior healthy report at the same
+        // version cannot be mistaken for a confirmation.
+        boolean versionMiss = backendTabletInfo.isSetVersion_miss() && backendTabletInfo.isVersion_miss();
+        long reportedContinuousVersion = backendTabletInfo.getVersion();
+        boolean holeBelowVisible = versionMiss && reportedContinuousVersion < visibleVersion;
+        boolean confirmedAcrossReports =
+                holeBelowVisible && replica.getVersionMissBaselineVersion() == reportedContinuousVersion;
+        replica.setVersionMissBaselineVersion(holeBelowVisible ? reportedContinuousVersion : -1L);
+        if (!confirmedAcrossReports) {
+            return false;
+        }
+        // Never strand the tablet: only recover when another replica is genuinely caught up and can serve as
+        // both query source and clone source.
+        return hasCaughtUpSourceReplicaOnAnotherBackend(tablet, replica, visibleVersion);
+    }
+
+    /**
+     * Whether the tablet has, on a backend other than the holed replica's, a healthy replica that is caught
+     * up to the visible version and can act as a query/clone source. Used by {@link #needRecoverVersionMiss}
+     * to avoid stranding a tablet that has no usable copy elsewhere.
+     *
+     * <p>The catch-up check uses {@link Replica#getLastReportVersion()}, which is set straight from the BE
+     * report, so (unlike the FE-side {@code Replica.version} that the version-miss bug inflates) it reflects
+     * the backend's true continuous version and proves the candidate genuinely holds the data.
+     */
+    private static boolean hasCaughtUpSourceReplicaOnAnotherBackend(LocalTablet tablet, Replica holedReplica,
+                                                                    long visibleVersion) {
+        SystemInfoService systemInfoService = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+        for (Replica candidate : tablet.getAllReplicas()) {
+            if (candidate.getBackendId() == holedReplica.getBackendId()) {
+                continue;
+            }
+            if (candidate.isBad() || candidate.isErrorState() || candidate.getState() != ReplicaState.NORMAL
+                    || candidate.getLastFailedVersion() > 0) {
+                continue;
+            }
+            // lastReportVersion comes straight from the BE report, so (unlike the masked Replica.version) it
+            // reflects the candidate's true continuous version and proves it genuinely holds the data.
+            if (candidate.getLastReportVersion() < visibleVersion) {
+                continue;
+            }
+            Backend candidateBackend = systemInfoService.getBackend(candidate.getBackendId());
+            if (candidateBackend != null && candidateBackend.isAlive()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void taskReport(long backendId, Map<TTaskType, Set<Long>> runningTasks) {
@@ -920,27 +1054,42 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
                 .updateDataCacheMetrics(backendId, DataCacheMetrics.buildFromThrift(metrics));
     }
 
-    private static void sync(Map<Long, TTablet> backendTablets, ListMultimap<Long, Long> tabletSyncMap,
+    private static void sync(Map<Long, TTablet> backendTablets, ListMultimap<Pair<Long, Long>, Long> tabletSyncMap,
                              long backendId, long backendReportVersion) {
         TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
         GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
-        for (Long dbId : tabletSyncMap.keySet()) {
+        for (Pair<Long, Long> dbTableId : tabletSyncMap.keySet()) {
+            long dbId = dbTableId.first;
+            long tableId = dbTableId.second;
+
             Database db = globalStateMgr.getLocalMetastore().getDbIncludeRecycleBin(dbId);
             if (db == null) {
                 continue;
             }
-            List<Long> allTabletIds = tabletSyncMap.get(dbId);
+
+            OlapTable olapTable = (OlapTable) globalStateMgr.getLocalMetastore().getTableIncludeRecycleBin(db, tableId);
+            if (olapTable == null) {
+                continue;
+            }
+
+            List<Long> allTabletIds = tabletSyncMap.get(dbTableId);
             int offset = 0;
 
-            LOG.info("before sync tablets in db[{}]. report num: {}. backend[{}]",
-                    dbId, allTabletIds.size(), backendId);
+            LOG.info("before sync tablets in db[{}], table[{}]. report num: {}. backend[{}]",
+                    dbId, tableId, allTabletIds.size(), backendId);
             while (offset < allTabletIds.size()) {
                 int syncCounter = 0;
                 int logSyncCounter = 0;
                 List<Long> tabletIds = allTabletIds.subList(offset, allTabletIds.size());
                 Locker locker = new Locker();
-                locker.lockDatabase(db.getId(), LockType.WRITE);
+                locker.lockTableWithIntensiveDbLock(dbId, tableId, LockType.WRITE);
                 try {
+                    // Get the table by tableId again, ensure it still exists under the lock.
+                    olapTable = (OlapTable) globalStateMgr.getLocalMetastore().getTableIncludeRecycleBin(db, tableId);
+                    if (olapTable == null) {
+                        break;
+                    }
+
                     List<TabletMeta> tabletMetaList = invertedIndex.getTabletMetaList(tabletIds);
                     for (int i = 0; i < tabletMetaList.size(); i++) {
                         offset++;
@@ -949,17 +1098,10 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
                             continue;
                         }
                         long tabletId = tabletIds.get(i);
-                        long tableId = tabletMeta.getTableId();
                         long physicalPartitionId = tabletMeta.getPhysicalPartitionId();
 
                         LOG.debug("sync tablet {} partition {} in db[{}]. backend[{}]",
                                 tabletId, physicalPartitionId, dbId, backendId);
-
-                        OlapTable olapTable =
-                                (OlapTable) globalStateMgr.getLocalMetastore().getTableIncludeRecycleBin(db, tableId);
-                        if (olapTable == null) {
-                            continue;
-                        }
 
                         PhysicalPartition partition = globalStateMgr.getLocalMetastore()
                                 .getPhysicalPartitionIncludeRecycleBin(olapTable, physicalPartitionId);
@@ -1058,21 +1200,21 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
                                         backendVersion);
                             }
                         }
-                        // update replica operation is heavy, couldn't do much in db write lock
+                        // update replica operation is heavy, couldn't do much in table write lock
                         if (logSyncCounter > 10) {
                             break;
                         }
                     } // end for tabletMetaSyncMap
                 } finally {
-                    locker.unLockDatabase(db.getId(), LockType.WRITE);
+                    locker.unLockTableWithIntensiveDbLock(dbId, tableId, LockType.WRITE);
                 }
-                LOG.info("sync {} update {} in {} tablets in db[{}]. backend[{}]", syncCounter, logSyncCounter,
-                        offset, dbId, backendId);
+                LOG.info("sync {} update {} in {} tablets in db[{}], table[{}]. backend[{}]", syncCounter, logSyncCounter,
+                        offset, dbId, tableId, backendId);
             }
         } // end for dbs
     }
 
-    private static void deleteFromMeta(ListMultimap<Long, Long> tabletDeleteFromMeta, long backendId,
+    protected static void deleteFromMeta(Table<Long, Long, List<Long>> tabletDeleteFromMeta, long backendId,
                                        long backendReportVersion) {
         AgentBatchTask createReplicaBatchTask = new AgentBatchTask();
         TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
@@ -1082,35 +1224,51 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
                 .getClusterInfo().getBackend(backendId).getDisks().values()) {
             hashToDiskInfo.put(diskInfo.getPathHash(), diskInfo);
         }
-        final long MAX_DB_WLOCK_HOLDING_TIME_MS = 1000L;
         List<Long> deleteTablets = new ArrayList<>();
         List<ReplicaPersistInfo> replicaPersistInfoList = new ArrayList<>();
-        DB_TRAVERSE:
-        for (Long dbId : tabletDeleteFromMeta.keySet()) {
+        // tabletDeleteFromMeta is grouped by (dbId, tableId), so each batch of doomed tablets is
+        // table-local. Scope the WRITE to that single table with an intensive lock instead of a
+        // full DB WRITE that would block every other table on this frequent BE-report path. The
+        // genuinely destructive delete happens in a later batch-delete callback outside this lock,
+        // guarded by LocalTablet's own tablet write lock.
+        TABLE_TRAVERSE:
+        for (Table.Cell<Long, Long, List<Long>> cell : tabletDeleteFromMeta.cellSet()) {
+            long dbId = cell.getRowKey();
+            long tableId = cell.getColumnKey();
             Database db = globalStateMgr.getLocalMetastore().getDbIncludeRecycleBin(dbId);
             if (db == null) {
                 continue;
             }
+            List<Long> tabletIds = cell.getValue();
             Locker locker = new Locker();
-            locker.lockDatabase(db.getId(), LockType.WRITE);
+            locker.lockTableWithIntensiveDbLock(dbId, tableId, LockType.WRITE);
+            boolean locked = true;
             long lockStartTime = System.currentTimeMillis();
             try {
                 int deleteCounter = 0;
-                List<Long> tabletIds = tabletDeleteFromMeta.get(dbId);
+                // Snapshot tablet metadata only after acquiring the table lock. A concurrent
+                // truncate/drop cannot run while we hold the lock, so the loop never acts on
+                // tablets that were removed from TabletInvertedIndex while we waited for the lock.
+                // Refreshed after every periodic relock for the same reason.
                 List<TabletMeta> tabletMetaList = invertedIndex.getTabletMetaList(tabletIds);
                 for (int i = 0; i < tabletMetaList.size(); i++) {
-                    // Because we need to write bdb with db write lock hold,
+                    // Because we need to write bdb with the table write lock hold,
                     // to avoid block other threads too long, we periodically release and
-                    // acquire the db write lock (every MAX_DB_WLOCK_HOLDING_TIME_MS milliseconds).
+                    // acquire the table write lock (every maxDbWLockHoldingTimeMs milliseconds).
                     long currentTime = System.currentTimeMillis();
-                    if (currentTime - lockStartTime > MAX_DB_WLOCK_HOLDING_TIME_MS) {
-                        locker.unLockDatabase(db.getId(), LockType.WRITE);
+                    if (currentTime - lockStartTime > maxDbWLockHoldingTimeMs) {
+                        locker.unLockTableWithIntensiveDbLock(dbId, tableId, LockType.WRITE);
+                        locked = false;
                         db = globalStateMgr.getLocalMetastore().getDbIncludeRecycleBin(dbId);
                         if (db == null) {
-                            continue DB_TRAVERSE;
+                            continue TABLE_TRAVERSE;
                         }
-                        locker.lockDatabase(db.getId(), LockType.WRITE);
+                        locker.lockTableWithIntensiveDbLock(dbId, tableId, LockType.WRITE);
+                        locked = true;
                         lockStartTime = currentTime;
+                        // Re-read metadata under the freshly re-acquired lock so we never act on
+                        // tablets that were truncated/dropped while the lock was released.
+                        tabletMetaList = invertedIndex.getTabletMetaList(tabletIds);
                     }
 
                     TabletMeta tabletMeta = tabletMetaList.get(i);
@@ -1118,7 +1276,6 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
                         continue;
                     }
                     long tabletId = tabletIds.get(i);
-                    long tableId = tabletMeta.getTableId();
                     long partitionId = tabletMeta.getPhysicalPartitionId();
 
                     LOG.debug("delete tablet {} in partition {} of table {} in db {} from meta. backend[{}]",
@@ -1288,11 +1445,13 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
                         }
                     }
                 } // end for tabletMetas
-                LOG.info("delete {} replica(s) from globalStateMgr in db[{}]", deleteCounter, dbId);
+                LOG.info("delete {} replica(s) from globalStateMgr in db[{}] table[{}]", deleteCounter, dbId, tableId);
             } finally {
-                locker.unLockDatabase(db.getId(), LockType.WRITE);
+                if (locked) {
+                    locker.unLockTableWithIntensiveDbLock(dbId, tableId, LockType.WRITE);
+                }
             }
-        } // end for dbs
+        } // end for (db, table) cells
 
         if (deleteTablets.size() > 0) {
             // no need to be protected by db lock, if the related meta is dropped, the replay code will ignore that tablet
@@ -1942,31 +2101,42 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
                     continue;
                 }
 
-                // already has one update scheam task, ignore to prevent send too many task
-                if (indexMeta.hasUpdateSchemaTask(backendId)) {
+                // Atomically reserve the slot for this backend to prevent sending too many tasks.
+                // The check-then-reserve is a single atomic operation, so two senders running
+                // concurrently under the shared READ lock cannot both observe "no task" and both
+                // enqueue a duplicate task. If a task is already in flight, skip this backend.
+                if (!indexMeta.addUpdateSchemaBackendIfAbsent(backendId)) {
                     continue;
                 }
 
-                List<TColumn> columnsDesc = Lists.newArrayList();
-                List<Integer> columnSortKeyUids = Lists.newArrayList();
+                try {
+                    List<TColumn> columnsDesc = Lists.newArrayList();
+                    List<Integer> columnSortKeyUids = Lists.newArrayList();
 
-                for (Column column : indexMeta.getSchema()) {
-                    TColumn tColumn = column.toThrift();
-                    tColumn.setColumn_name(column.getColumnId().getId());
-                    column.setIndexFlag(tColumn, olapTable.getIndexes(), olapTable.getBfColumnIds());
-                    columnsDesc.add(tColumn);
-                }
-                if (indexMeta.getSortKeyUniqueIds() != null) {
-                    columnSortKeyUids.addAll(indexMeta.getSortKeyUniqueIds());
-                }
-                TOlapTableColumnParam columnParam = new TOlapTableColumnParam(columnsDesc, columnSortKeyUids,
-                        indexMeta.getShortKeyColumnCount());
+                    for (Column column : indexMeta.getSchema()) {
+                        TColumn tColumn = column.toThrift();
+                        tColumn.setColumn_name(column.getColumnId().getId());
+                        column.setIndexFlag(tColumn, olapTable.getIndexes(), olapTable.getBfColumnIds());
+                        columnsDesc.add(tColumn);
+                    }
+                    if (indexMeta.getSortKeyUniqueIds() != null) {
+                        columnSortKeyUids.addAll(indexMeta.getSortKeyUniqueIds());
+                    }
+                    TOlapTableColumnParam columnParam = new TOlapTableColumnParam(columnsDesc, columnSortKeyUids,
+                            indexMeta.getShortKeyColumnCount());
 
-                UpdateSchemaTask task = new UpdateSchemaTask(backendId, db.getId(), olapTable.getId(),
-                        indexId, tablets, indexMeta.getSchemaId(), indexMeta.getSchemaVersion(),
-                        columnParam);
-                updateSchemaBatchTask.addTask(task);
-                indexMeta.addUpdateSchemaBackend(backendId);
+                    UpdateSchemaTask task = new UpdateSchemaTask(backendId, db.getId(), olapTable.getId(),
+                            indexId, tablets, indexMeta.getSchemaId(), indexMeta.getSchemaVersion(),
+                            columnParam);
+                    updateSchemaBatchTask.addTask(task);
+                } catch (RuntimeException e) {
+                    // Reservation happened before the task was built/enqueued, so release it on
+                    // failure. Otherwise this backend would stay marked forever (the finish RPC
+                    // only clears it after a task actually completes) and no future UPDATE_SCHEMA
+                    // task would ever be sent for it.
+                    indexMeta.removeUpdateSchemaBackend(backendId);
+                    throw e;
+                }
             } finally {
                 locker.unLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(olapTable.getId()), LockType.READ);
             }
@@ -2218,17 +2388,33 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
     }
 
     public int getReportQueueSize() {
-        return reportQueue.size();
+        return reportQueue.size() + resourceReportQueue.size();
+    }
+
+    @Override
+    public synchronized void start() {
+        resourceReportDaemon.start();
+        super.start();
+    }
+
+    @Override
+    public void setStop() {
+        super.setStop();
+        resourceReportDaemon.setStop();
     }
 
     @Override
     protected void runOneCycle() {
+        consumeQueue(reportQueue, "report");
+    }
+
+    private void consumeQueue(BlockingQueue<Pair<Long, ReportType>> queue, String queueName) {
         while (true) {
             try {
-                Pair<Long, ReportType> pair = reportQueue.take();
-                ReportTask task = null;
+                Pair<Long, ReportType> pair = queue.take();
+                ReportTask task;
                 try (CloseableLock ignored = CloseableLock.lock(lock.writeLock())) {
-                    // using the lastest task
+                    // using the latest task
                     task = pendingTaskMap.get(pair.second).get(pair.first);
                     if (task == null) {
                         throw new Exception("pendingTaskMap not exists " + pair.first);
@@ -2237,8 +2423,19 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
                 }
                 task.exec();
             } catch (Exception e) {
-                LOG.warn("got interupted exception when executing report", e);
+                LOG.warn("got exception when executing {} report", queueName, e);
             }
+        }
+    }
+
+    private class ResourceReportDaemon extends Daemon {
+        public ResourceReportDaemon() {
+            super("resource-report-handler");
+        }
+
+        @Override
+        protected void runOneCycle() {
+            consumeQueue(resourceReportQueue, "resource");
         }
     }
 }

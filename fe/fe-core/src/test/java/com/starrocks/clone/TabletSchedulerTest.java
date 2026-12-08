@@ -44,6 +44,7 @@ import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.concurrent.lock.LockManager;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
+import com.starrocks.common.util.concurrent.lock.YieldableLock;
 import com.starrocks.lake.snapshot.ClusterSnapshotMgr;
 import com.starrocks.persist.EditLog;
 import com.starrocks.qe.VariableMgr;
@@ -82,6 +83,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.starrocks.catalog.KeysType.DUP_KEYS;
 
@@ -167,6 +170,63 @@ public class TabletSchedulerTest {
     }
 
     @Test
+    public void testRemoveAllTabletIdsIfExpired() throws InterruptedException {
+        Database db = new Database(1, "db");
+        Table table = new Table(3, "table", Table.TableType.OLAP, new ArrayList<>());
+        Partition partition = new Partition(5, 6, "partition", null, null);
+
+        CatalogRecycleBin recycleBin = new CatalogRecycleBin();
+        recycleBin.recycleDatabase(db, new HashSet<>(), true);
+        recycleBin.recycleTable(db.getId(), table, true);
+        RecyclePartitionInfo recyclePartitionInfo = new RecycleRangePartitionInfo(db.getId(), table.getId(),
+                partition, null, new DataProperty(null), (short) 2, false, null);
+        recycleBin.recyclePartition(recyclePartitionInfo);
+
+        List<TabletSchedCtx> allCtxs = new ArrayList<>();
+        List<Triple<Database, Table, Partition>> arguments = Arrays.asList(
+                Triple.of(db, table, partition),
+                Triple.of(db, table, partition),
+                Triple.of(db, table, partition),
+                Triple.of(db, table, partition)
+        );
+        int tabletId = 1;
+        for (Triple<Database, Table, Partition> triple : arguments) {
+            TabletSchedCtx tabletSchedCtx = new TabletSchedCtx(
+                    TabletSchedCtx.Type.REPAIR,
+                    triple.getLeft().getId(),
+                    triple.getMiddle().getId(),
+                    triple.getRight().getDefaultPhysicalPartition().getId(),
+                    1,
+                    tabletId++,
+                    System.currentTimeMillis(),
+                    systemInfoService);
+            tabletSchedCtx.setOrigPriority(TabletSchedCtx.Priority.LOW);
+            allCtxs.add(tabletSchedCtx);
+        }
+
+        Deencapsulation.setField(GlobalStateMgr.getCurrentState(), "recycleBin", recycleBin);
+        TabletScheduler tabletScheduler = new TabletScheduler(tabletSchedulerStat);
+
+        long originalCatalogTrashExpireSecond = Config.catalog_trash_expire_second;
+
+        try {
+            Config.catalog_trash_expire_second = 1;
+            allCtxs.forEach(e -> tabletScheduler.addTablet(e, false));
+            Assertions.assertEquals(tabletScheduler.getTotalNum(), 4);
+            Thread.sleep(1100);
+            List<TabletSchedCtx> nextBatch = Deencapsulation.invoke(tabletScheduler, "getNextTabletCtxBatch");
+            Assertions.assertEquals(nextBatch.size(), 0);
+            Assertions.assertEquals(tabletScheduler.getTotalNum(), 0);
+            Assertions.assertEquals(tabletScheduler.getHistoryNum(), 4);
+            for (TabletSchedCtx ctx : allCtxs) {
+                Assertions.assertEquals(ctx.getState(), TabletSchedCtx.State.EXPIRED);
+            }
+        } finally {
+            Config.catalog_trash_expire_second = originalCatalogTrashExpireSecond;
+        }
+    }
+
+    @Test
     public void testSubmitBatchTaskIfNotExpired() {
         Database badDb = new Database(1, "mal");
         Database goodDB = new Database(2, "bueno");
@@ -243,13 +303,9 @@ public class TabletSchedulerTest {
 
         new Thread(() -> {
             for (int i = 0; i < 10; i++) {
-                Locker locker = new Locker();
                 tabletSchedCtxList.get(i).setOrigPriority(TabletSchedCtx.Priority.NORMAL);
-                try {
-                    locker.lockDatabase(goodDB.getId(), LockType.READ);
-                    tabletScheduler.blockingAddTabletCtxToScheduler(goodDB, tabletSchedCtxList.get(i), false);
-                } finally {
-                    locker.unLockDatabase(goodDB.getId(), LockType.READ);
+                try (YieldableLock lock = YieldableLock.lockDatabase(goodDB.getId(), LockType.READ)) {
+                    tabletScheduler.blockingAddTabletCtxToScheduler(tabletSchedCtxList.get(i), false, lock);
                 }
             }
         }, "testAddCtx").start();
@@ -257,6 +313,72 @@ public class TabletSchedulerTest {
         Thread.sleep(2000);
         tabletScheduler.removeOneFromPendingQ();
         Thread.sleep(1000);
+        Assertions.assertEquals(9, tabletScheduler.getPendingTabletsInfo(100).size());
+
+        Config.tablet_sched_max_scheduling_tablets = oldVal;
+    }
+
+    @Test
+    public void testPendingAddTabletCtxWithIntensiveTableLock() throws InterruptedException {
+        int oldVal = Config.tablet_sched_max_scheduling_tablets;
+        Config.tablet_sched_max_scheduling_tablets = 8;
+
+        TabletScheduler tabletScheduler = new TabletScheduler(tabletSchedulerStat);
+        Database db = new Database(20, "db20");
+        Table table = new Table(40, "tbl40", Table.TableType.OLAP, new ArrayList<>());
+        Partition partition = new Partition(60, 66, "p60", new MaterializedIndex(), null);
+
+        List<TabletSchedCtx> tabletSchedCtxList = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            TabletSchedCtx ctx = new TabletSchedCtx(
+                    TabletSchedCtx.Type.REPAIR,
+                    db.getId(),
+                    table.getId(),
+                    partition.getId(),
+                    1,
+                    i,
+                    System.currentTimeMillis(),
+                    systemInfoService);
+            ctx.setOrigPriority(TabletSchedCtx.Priority.NORMAL);
+            tabletSchedCtxList.add(ctx);
+        }
+
+        // Mimic TabletChecker.checkOneTable(): add tablet ctxs while holding an intensive
+        // table READ lock scope (INTENTION_SHARED on the db + READ on the table). The blocking
+        // add must yield exactly this scope while waiting; releasing any other lock shape would
+        // die with IllegalMonitorStateException once the queue is full.
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        Thread addThread = new Thread(() -> {
+            try {
+                for (int i = 0; i < 10; i++) {
+                    try (YieldableLock lock = YieldableLock.lockTableWithIntensiveDbLock(
+                            db.getId(), table.getId(), LockType.READ)) {
+                        tabletScheduler.blockingAddTabletCtxToScheduler(tabletSchedCtxList.get(i), false, lock);
+                    }
+                }
+            } catch (Throwable t) {
+                error.set(t);
+            }
+        }, "testAddCtxWithTableLock");
+        addThread.start();
+
+        Thread.sleep(2000);
+        // The adding thread is now blocked on the last tablet ctx and must have released both
+        // of its locks during the wait: a db WRITE lock (conflicts with INTENTION_SHARED) and
+        // an intensive table WRITE lock (conflicts with table READ) must be acquirable.
+        Locker probeLocker = new Locker();
+        Assertions.assertTrue(
+                probeLocker.tryLockDatabase(db.getId(), LockType.WRITE, 2000, TimeUnit.MILLISECONDS));
+        probeLocker.unLockDatabase(db.getId(), LockType.WRITE);
+        Assertions.assertTrue(probeLocker.tryLockTableWithIntensiveDbLock(
+                db.getId(), table.getId(), LockType.WRITE, 2000, TimeUnit.MILLISECONDS));
+        probeLocker.unLockTableWithIntensiveDbLock(db.getId(), table.getId(), LockType.WRITE);
+
+        // Free one slot so the blocked add can complete and the thread can exit.
+        tabletScheduler.removeOneFromPendingQ();
+        addThread.join(10000);
+        Assertions.assertFalse(addThread.isAlive());
+        Assertions.assertNull(error.get(), "blocking add must not throw: " + error.get());
         Assertions.assertEquals(9, tabletScheduler.getPendingTabletsInfo(100).size());
 
         Config.tablet_sched_max_scheduling_tablets = oldVal;
@@ -625,5 +747,60 @@ public class TabletSchedulerTest {
         ExceptionChecker.expectThrowsWithMsg(SchedException.class,
                 "unable to delete any colocate redundant replicas. replicas: 10001:-1/-1/-1/0:NORMAL:NIL,, backend set: [10001]",
                 () -> Deencapsulation.invoke(tabletScheduler, "handleColocateRedundant", ctx));
+    }
+
+    @Test
+    public void testResetDecommStatForSingleReplicaTabletWithNullTablet() {
+        long tabletId = 10006L;
+        long replicaId = 10007L;
+        long beId = 10001L;
+
+        // Create a replica with DECOMMISSION state
+        Replica decommissionedReplica = new Replica(replicaId, beId, -1, Replica.ReplicaState.DECOMMISSION);
+        List<Replica> replicas = Lists.newArrayList(decommissionedReplica);
+
+        // Create a TabletSchedCtx but don't set the tablet (getTablet() will return null)
+        TabletSchedCtx ctx = new TabletSchedCtx(TabletSchedCtx.Type.BALANCE,
+                10002L, 10003L, 10004L, 10005L, tabletId, System.currentTimeMillis());
+        ctx.setDecommissionedReplica(decommissionedReplica);
+
+        TabletScheduler tabletScheduler = new TabletScheduler(new TabletSchedulerStat());
+
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public TabletScheduler getTabletScheduler() {
+                return tabletScheduler;
+            }
+        };
+
+        // Add the context to scheduler so getTabletSchedCtx can find it
+        Deencapsulation.invoke(tabletScheduler, "addToPendingTablets", ctx);
+
+        // This should not throw NullPointerException even though ctx.getTablet() returns null
+        TabletScheduler.resetDecommStatForSingleReplicaTabletUnlocked(tabletId, replicas);
+    }
+
+    @Test
+    public void testResetDecommStatForSingleReplicaTabletWithNullTabletScheduler() {
+        long tabletId = 10006L;
+        long replicaId = 10007L;
+        long beId = 10001L;
+
+        // Create a replica with DECOMMISSION state
+        Replica decommissionedReplica = new Replica(replicaId, beId, -1, Replica.ReplicaState.DECOMMISSION);
+        List<Replica> replicas = Lists.newArrayList(decommissionedReplica);
+
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public TabletScheduler getTabletScheduler() {
+                return null;
+            }
+        };
+
+        // This should not throw NullPointerException even though getTabletScheduler() returns null
+        TabletScheduler.resetDecommStatForSingleReplicaTabletUnlocked(tabletId, replicas);
+
+        // If we reach here without exception, the test passes
+        Assertions.assertTrue(true);
     }
 }

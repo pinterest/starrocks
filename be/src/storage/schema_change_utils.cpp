@@ -280,6 +280,9 @@ bool ChunkChanger::change_chunk_v2(ChunkPtr& base_chunk, ChunkPtr& new_chunk, co
             // init for expression evaluation only
             auto new_col_status = (_schema_mapping[i].mv_expr_ctx)->evaluate(base_chunk.get());
             if (!new_col_status.ok()) {
+                LOG(WARNING) << "expr evaluate failed for rollup column: column_index=" << i
+                             << ", column_name=" << new_schema.field(i)->name() << ", ref_column=" << ref_column
+                             << ", status: " << new_col_status.status();
                 return false;
             }
             auto new_col = new_col_status.value();
@@ -289,15 +292,8 @@ bool ChunkChanger::change_chunk_v2(ChunkPtr& base_chunk, ChunkPtr& new_chunk, co
                 return false;
             }
 
-            if (new_col->only_null()) {
-                // unfold only null columns to avoid no default values.
-                auto unfold_col = new_col->clone_empty();
-                unfold_col->append_nulls(new_col->size());
-                new_col = std::move(unfold_col);
-            } else {
-                // NOTE: Unpack const column first to avoid generating NullColumn<ConstColumn> result.
-                new_col = ColumnHelper::unpack_and_duplicate_const_column(new_col->size(), new_col);
-            }
+            const auto& type_desc = _schema_mapping[i].mv_expr_ctx->root()->type();
+            new_col = ColumnHelper::unfold_const_column(type_desc, new_col->size(), new_col);
 
             if (new_schema.field(i)->is_nullable()) {
                 new_col = ColumnHelper::cast_to_nullable_column(new_col);

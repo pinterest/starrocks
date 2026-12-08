@@ -50,6 +50,7 @@ import com.starrocks.common.FeConstants;
 import com.starrocks.common.InternalErrorCode;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.Status;
+import com.starrocks.common.ThreadPoolManager;
 import com.starrocks.common.ThriftServer;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
@@ -115,7 +116,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -126,6 +130,8 @@ public class DefaultCoordinator extends Coordinator {
     private static final Logger LOG = LogManager.getLogger(DefaultCoordinator.class);
 
     private static final int DEFAULT_PROFILE_TIMEOUT_SECOND = 2;
+    private static final ExecutorService EXTERNAL_RESOURCE_CLEANUP_EXECUTOR =
+            ThreadPoolManager.newDaemonCacheThreadPool(32, 1024, "external-resource-cleanup", false);
 
     private final JobSpec jobSpec;
     private final ExecutionDAG executionDAG;
@@ -166,6 +172,8 @@ public class DefaultCoordinator extends Coordinator {
     private ShortCircuitExecutor shortCircuitExecutor = null;
     private boolean isShortCircuit = false;
     private boolean isBinaryRow = false;
+    private final AtomicBoolean externalResourcesCleared = new AtomicBoolean(false);
+    private final AtomicBoolean externalResourcesCleanupScheduled = new AtomicBoolean(false);
 
     private long estimatedMemCost;
     private ExecutionSchedule scheduler;
@@ -175,17 +183,17 @@ public class DefaultCoordinator extends Coordinator {
         @Override
         public DefaultCoordinator createQueryScheduler(ConnectContext context, List<PlanFragment> fragments,
                                                        List<ScanNode> scanNodes,
-                                                       TDescriptorTable descTable) {
+                                                       TDescriptorTable descTable, ExecPlan execPlan) {
             JobSpec jobSpec =
-                    JobSpec.Factory.fromQuerySpec(context, fragments, scanNodes, descTable, TQueryType.SELECT);
+                    JobSpec.Factory.fromQuerySpec(context, fragments, scanNodes, descTable, TQueryType.SELECT, execPlan);
             return new DefaultCoordinator(context, jobSpec);
         }
 
         @Override
         public DefaultCoordinator createInsertScheduler(ConnectContext context, List<PlanFragment> fragments,
                                                         List<ScanNode> scanNodes,
-                                                        TDescriptorTable descTable) {
-            JobSpec jobSpec = JobSpec.Factory.fromQuerySpec(context, fragments, scanNodes, descTable, TQueryType.LOAD);
+                                                        TDescriptorTable descTable, ExecPlan execPlan) {
+            JobSpec jobSpec = JobSpec.Factory.fromQuerySpec(context, fragments, scanNodes, descTable, TQueryType.LOAD, execPlan);
             return new DefaultCoordinator(context, jobSpec);
         }
 
@@ -237,27 +245,10 @@ public class DefaultCoordinator extends Coordinator {
         public DefaultCoordinator createRefreshDictionaryCacheScheduler(ConnectContext context, TUniqueId queryId,
                                                                         DescriptorTable descTable,
                                                                         List<PlanFragment> fragments,
-                                                                        List<ScanNode> scanNodes) {
+                                                                        List<ScanNode> scanNodes, ExecPlan execPlan) {
 
-            JobSpec jobSpec = JobSpec.Factory.fromRefreshDictionaryCacheSpec(context, queryId, descTable, fragments,
-                    scanNodes);
-            return new DefaultCoordinator(context, jobSpec);
-        }
-
-        @Override
-        public DefaultCoordinator createNonPipelineBrokerLoadScheduler(Long jobId, TUniqueId queryId,
-                                                                       DescriptorTable descTable,
-                                                                       List<PlanFragment> fragments,
-                                                                       List<ScanNode> scanNodes,
-                                                                       String timezone,
-                                                                       long startTime,
-                                                                       Map<String, String> sessionVariables,
-                                                                       ConnectContext context, long execMemLimit,
-                                                                       long warehouseId) {
-            JobSpec jobSpec = JobSpec.Factory.fromNonPipelineBrokerLoadJobSpec(context, jobId, queryId, descTable,
-                    fragments, scanNodes, timezone,
-                    startTime, sessionVariables, execMemLimit, warehouseId);
-
+            JobSpec jobSpec = JobSpec.Factory.fromRefreshDictionaryCacheSpec(
+                    context, queryId, descTable, fragments, scanNodes, execPlan);
             return new DefaultCoordinator(context, jobSpec);
         }
     }
@@ -573,6 +564,8 @@ public class DefaultCoordinator extends Coordinator {
             deliverExecFragments(option);
         }
 
+        scheduler.continueSchedule(option);
+
         // Prevent `explain scheduler` from waiting until the profile timeout.
         if (!option.doDeploy) {
             queryProfile.finishAllInstances(Status.OK);
@@ -739,11 +732,17 @@ public class DefaultCoordinator extends Coordinator {
     }
 
     private boolean isInternalCancelError(String errMsg) {
-        return errMsg.equals(FeConstants.LIMIT_REACH_ERROR) || errMsg.equals(FeConstants.QUERY_FINISHED_ERROR);
+        return errMsg.startsWith(FeConstants.LIMIT_REACH_ERROR) || errMsg.startsWith(FeConstants.QUERY_FINISHED_ERROR);
     }
 
     private void handleErrorExecution(Status status, FragmentInstanceExecState execution, Throwable failure)
             throws StarRocksException, RpcException {
+        if (returnedAllResults && status.isCancelled()) {
+            // Receiver already got EOS; any in-flight deploy that races with our QUERY_FINISHED cancel
+            // returns Cancelled("QueryFinished") or Cancelled("Query terminates prematurely") on the BE.
+            // These are not real errors.
+            return;
+        }
         switch (Objects.requireNonNull(status.getErrorCode())) {
             case TIMEOUT:
                 cancelInternal(PPlanFragmentCancelReason.INTERNAL_ERROR);
@@ -1041,8 +1040,11 @@ public class DefaultCoordinator extends Coordinator {
 
     private void cancelInternal(PPlanFragmentCancelReason cancelReason) {
         jobSpec.getSlotProvider().cancelSlotRequirement(slot);
+        clearExternalResourcesAsync();
+
         if (!isInternalCancel(cancelReason) && StringUtils.isEmpty(connectContext.getState().getErrorMessage())) {
-            connectContext.getState().setError(cancelReason.toString());
+            String errorMsg = String.format("[reason=%s] [msg=%s]", cancelReason, queryStatus.getErrorMsg());
+            connectContext.getState().setError(errorMsg);
         }
         if (null != receiver) {
             receiver.cancel();
@@ -1064,22 +1066,67 @@ public class DefaultCoordinator extends Coordinator {
         }
     }
 
+    @Override
+    public void clearExternalResources() {
+        if (!externalResourcesCleared.compareAndSet(false, true)) {
+            return;
+        }
+        doClearExternalResources();
+    }
+
+    private void clearExternalResourcesAsync() {
+        if (externalResourcesCleared.get() || !externalResourcesCleanupScheduled.compareAndSet(false, true)) {
+            return;
+        }
+        // This is a containment for connector cleanup stalls, not a fix for the connector close itself.
+        // Some connectors may block while closing remote metadata/file iterators. Run cleanup outside the
+        // coordinator lock so KILL/query cancellation can still make progress if external cleanup stalls.
+        try {
+            EXTERNAL_RESOURCE_CLEANUP_EXECUTOR.execute(this::clearExternalResources);
+        } catch (RejectedExecutionException e) {
+            externalResourcesCleanupScheduled.set(false);
+            LOG.warn("submit external resource cleanup task failed, query id: {}",
+                    DebugUtil.printId(jobSpec.getQueryId()), e);
+        }
+    }
+
+    private void doClearExternalResources() {
+        for (ScanNode scanNode : jobSpec.getScanNodes()) {
+            try {
+                scanNode.clear();
+            } catch (Exception e) {
+                LOG.warn("clear scan code failed for {}", scanNode.getClass().getSimpleName(), e);
+            }
+        }
+    }
+
     private boolean isPhasedSchedule() {
         return scheduler instanceof PhasedExecutionSchedule;
     }
 
     // For phased schedule execution, we cancel the query context. (BE will cancel the relevant fragment internally)
     private void cancelRemoteQueryContext(PPlanFragmentCancelReason cancelReason) {
-        executionDAG.cancelQueryContext(cancelReason);
+        // Get the actual error message to propagate to BEs
+        String errorMessage = null;
+        if (cancelReason == PPlanFragmentCancelReason.INTERNAL_ERROR && !queryStatus.ok()) {
+            errorMessage = queryStatus.getErrorMsg();
+        }
+        executionDAG.cancelQueryContext(cancelReason, errorMessage);
     }
 
     private void cancelRemoteFragmentsAsync(PPlanFragmentCancelReason cancelReason) {
         scheduler.cancel();
+        // Get the actual error message to propagate to BEs
+        String errorMessage = null;
+        if (cancelReason == PPlanFragmentCancelReason.INTERNAL_ERROR && !queryStatus.ok()) {
+            errorMessage = queryStatus.getErrorMsg();
+        }
+        
         for (FragmentInstanceExecState execState : executionDAG.getExecutions()) {
             // If the execState fails to be cancelled, and it has been finished or not been deployed,
             // count down the profileDoneSignal of this execState immediately,
             // because the profile report will not arrive anymore for the finished or non-deployed execState.
-            if (!execState.cancelFragmentInstance(cancelReason) &&
+            if (!execState.cancelFragmentInstance(cancelReason, errorMessage) &&
                     (!execState.hasBeenDeployed() || execState.isFinished())) {
                 queryProfile.finishInstance(execState.getInstanceId());
             }

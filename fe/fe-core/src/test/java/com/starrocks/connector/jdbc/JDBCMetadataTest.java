@@ -23,8 +23,10 @@ import com.starrocks.catalog.JDBCTable;
 import com.starrocks.catalog.PrimitiveType;
 import com.starrocks.catalog.ScalarType;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.Config;
 import com.starrocks.qe.ConnectContext;
 import com.zaxxer.hikari.HikariDataSource;
+import mockit.Delegate;
 import mockit.Expectations;
 import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
@@ -39,6 +41,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executor;
 
 import static com.starrocks.catalog.JDBCResource.DRIVER_CLASS;
 
@@ -247,6 +250,105 @@ public class JDBCMetadataTest {
     }
 
     @Test
+    public void testDbCacheHit() {
+        // Test that second getDb call uses cache (getCatalogs only called once)
+        try {
+            // Enable cache for this test and create new JDBCMetadata instance
+            Map<String, String> cachedProperties = new HashMap<>(properties);
+            cachedProperties.put("jdbc_meta_cache_enable", "true");
+
+            JDBCMetadata jdbcMetadata = new JDBCMetadata(cachedProperties, "catalog", dataSource);
+
+            new Expectations() {
+                {
+                    dataSource.getConnection();
+                    result = connection;
+                    minTimes = 0;
+
+                    // getCatalogs should only be called ONCE due to caching
+                    connection.getMetaData().getCatalogs();
+                    result = dbResult;
+                    minTimes = 1;
+                    maxTimes = 1;
+
+                    connection.getMetaData().getTables("test", null, null,
+                            new String[] {"TABLE", "VIEW"});
+                    result = tableResult;
+                    minTimes = 0;
+
+                    connection.getMetaData().getColumns("test", null, "tbl1", "%");
+                    result = columnResult;
+                    minTimes = 0;
+                }
+            };
+
+            dbResult.beforeFirst();
+            Database db1 = jdbcMetadata.getDb(new ConnectContext(), "test");
+            Assertions.assertNotNull(db1);
+            Assertions.assertEquals("test", db1.getOriginName());
+
+            // Second call should use cache, getCatalogs won't be called again
+            Database db2 = jdbcMetadata.getDb(new ConnectContext(), "test");
+            Assertions.assertNotNull(db2);
+            Assertions.assertEquals("test", db2.getOriginName());
+        } catch (Exception e) {
+            System.out.println(e.getMessage());
+            Assertions.fail();
+        }
+    }
+
+    @Test
+    public void testDbCacheMissForNonExistentDb() {
+        // Test getDb returns null for non-existent database
+        try {
+            JDBCMetadata jdbcMetadata = new JDBCMetadata(properties, "catalog", dataSource);
+            dbResult.beforeFirst();
+            Database db = jdbcMetadata.getDb(new ConnectContext(), "nonexistent");
+            Assertions.assertNull(db);
+        } catch (Exception e) {
+            System.out.println(e.getMessage());
+            Assertions.fail();
+        }
+    }
+
+    @Test
+    public void testDbCacheEnabledReturnsNullForNonExistentDb() throws SQLException {
+        // Test that getDb returns null (not NPE) for non-existent database when cache is enabled
+        // This is the bug fix test - previously it would throw NullPointerException due to
+        // Objects.requireNonNull() in JDBCMetaCache.get() when the lambda returned null
+
+        MockResultSet emptySchemaResult = new MockResultSet("schemas");
+        emptySchemaResult.addColumn("TABLE_SCHEM", Arrays.asList("information_schema"));
+
+        new Expectations() {
+            {
+                dataSource.getConnection();
+                result = connection;
+                minTimes = 0;
+
+                // Mock getSchemas to return empty result (simulating non-existent database)
+                connection.getMetaData().getSchemas();
+                result = emptySchemaResult;
+                minTimes = 0;
+            }
+        };
+
+        // Enable cache
+        Map<String, String> cachedProperties = new HashMap<>(properties);
+        cachedProperties.put("jdbc_meta_cache_enable", "true");
+
+        JDBCMetadata jdbcMetadata = new JDBCMetadata(cachedProperties, "catalog", dataSource);
+
+        // First call - should return null without throwing NPE
+        Database db1 = jdbcMetadata.getDb(new ConnectContext(), "nonexistent_db");
+        Assertions.assertNull(db1, "First call should return null for non-existent database");
+
+        // Second call - should also return null (not cached, and no NPE)
+        Database db2 = jdbcMetadata.getDb(new ConnectContext(), "nonexistent_db");
+        Assertions.assertNull(db2, "Second call should also return null for non-existent database");
+    }
+
+    @Test
     public void testGetJdbcUrl() {
         properties.put(JDBCResource.URI, "jdbc:mysql://127.0.0.1:3306");
         JDBCMetadata jdbcMetadata = new JDBCMetadata(properties, "catalog");
@@ -254,6 +356,38 @@ public class JDBCMetadataTest {
         properties.put(JDBCResource.URI, "jdbc:mysql://abc.mysql.com:3306");
         jdbcMetadata = new JDBCMetadata(properties, "catalog");
         Assertions.assertEquals("jdbc:mariadb://abc.mysql.com:3306", jdbcMetadata.getJdbcUrl());
+    }
+
+    @Test
+    public void testGetTableDoesNotFetchComment() throws SQLException {
+        // getTable() must not populate the comment, keeping its hot path single
+        // round-trip (getColumns only). Comment fetch is deferred to
+        // getTableComment(). No getTables() mock is set for "tbl1" here so any
+        // unintended REMARKS round-trip in the lambda would also surface via the
+        // returned table's empty comment.
+        JDBCMetadata jdbcMetadata = new JDBCMetadata(properties, "catalog", dataSource);
+        Table table = jdbcMetadata.getTable(new ConnectContext(), "test", "tbl1");
+        Assertions.assertNotNull(table);
+        Assertions.assertEquals("", table.getComment());
+    }
+
+    @Test
+    public void testGetTableCommentReadsRemarks() throws SQLException {
+        MockResultSet tablesWithRemarks = new MockResultSet("tables_with_remarks");
+        tablesWithRemarks.addColumn("TABLE_NAME", Arrays.asList("tbl1"));
+        tablesWithRemarks.addColumn("REMARKS", Arrays.asList("jdbc table comment"));
+
+        new Expectations() {
+            {
+                connection.getMetaData().getTables("test", null, "tbl1", new String[] {"TABLE", "VIEW"});
+                result = tablesWithRemarks;
+                minTimes = 0;
+            }
+        };
+
+        JDBCMetadata jdbcMetadata = new JDBCMetadata(properties, "catalog", dataSource);
+        String comment = jdbcMetadata.getTableComment(new ConnectContext(), "test", "tbl1");
+        Assertions.assertEquals("jdbc table comment", comment);
     }
 
     @Test
@@ -266,5 +400,193 @@ public class JDBCMetadataTest {
         properties.put(JDBCResource.CHECK_SUM, "xxxx");
         properties.put(JDBCResource.DRIVER_URL, "xxxx");
         new JDBCMetadata(properties, "catalog");
+    }
+
+    @Test
+    public void testGetConnectionSetsNetworkTimeout() throws SQLException {
+        long originalTimeoutMs = Config.jdbc_network_timeout_ms;
+        try {
+            // Verify timeout value is correctly passed (Optimization 1)
+            Config.jdbc_network_timeout_ms = 12345;
+            new Expectations() {
+                {
+                    connection.setNetworkTimeout(
+                            (java.util.concurrent.ExecutorService) any,
+                            12345);  // Verify config value is passed correctly in milliseconds
+                    minTimes = 1;  // Fail test if setNetworkTimeout is not called
+
+                    connection.getMetaData().getCatalogs();
+                    result = dbResult;
+                    minTimes = 0;
+                }
+            };
+
+            JDBCMetadata jdbcMetadata = new JDBCMetadata(properties, "catalog", dataSource);
+            dbResult.beforeFirst();
+            List<String> result = jdbcMetadata.listDbNames(new ConnectContext());
+            // Assert the operation completes successfully
+            Assertions.assertEquals(Lists.newArrayList("test"), result);
+
+        } finally {
+            Config.jdbc_network_timeout_ms = originalTimeoutMs;
+        }
+    }
+
+    @Test
+    public void testNetworkTimeoutBoundaryConditions() throws SQLException {
+        long originalTimeoutMs = Config.jdbc_network_timeout_ms;
+        try {
+            // Test boundary conditions (Optimization 2)
+
+            // Boundary 1: timeout = 1ms (smallest positive value)
+            Config.jdbc_network_timeout_ms = 1;
+            new Expectations() {
+                {
+                    connection.setNetworkTimeout((Executor) any, 1);
+                    minTimes = 1;
+                    connection.getMetaData().getCatalogs();
+                    result = dbResult;
+                }
+            };
+            JDBCMetadata jdbcMetadata1 = new JDBCMetadata(properties, "catalog", dataSource);
+            dbResult.beforeFirst();
+            List<String> result1 = jdbcMetadata1.listDbNames(new ConnectContext());
+            Assertions.assertEquals(Lists.newArrayList("test"), result1, "boundary: timeout=1ms");
+
+            // Boundary 2: timeout = Integer.MAX_VALUE
+            Config.jdbc_network_timeout_ms = Integer.MAX_VALUE;
+            new Expectations() {
+                {
+                    connection.setNetworkTimeout((Executor) any, Integer.MAX_VALUE);
+                    minTimes = 1;
+                    connection.getMetaData().getCatalogs();
+                    result = dbResult;
+                }
+            };
+            JDBCMetadata jdbcMetadata2 = new JDBCMetadata(properties, "catalog", dataSource);
+            dbResult.beforeFirst();
+            List<String> result2 = jdbcMetadata2.listDbNames(new ConnectContext());
+            Assertions.assertEquals(Lists.newArrayList("test"), result2, "boundary: timeout=MAX_VALUE");
+
+            // Boundary 3: timeout = -1, setNetworkTimeout should NOT be called (code has >= 0 check)
+            Config.jdbc_network_timeout_ms = -1;
+            new Expectations() {
+                {
+                    // When timeout = -1, setNetworkTimeout should not be called
+                    connection.setNetworkTimeout((Executor) any, anyInt);
+                    maxTimes = 0;  // Fail test if setNetworkTimeout is called
+                    connection.getMetaData().getCatalogs();
+                    result = dbResult;
+                }
+            };
+            JDBCMetadata jdbcMetadata3 = new JDBCMetadata(properties, "catalog", dataSource);
+            dbResult.beforeFirst();
+            List<String> result3 = jdbcMetadata3.listDbNames(new ConnectContext());
+            Assertions.assertEquals(Lists.newArrayList("test"), result3,
+                    "boundary: timeout=-1 (should NOT call setNetworkTimeout)");
+
+        } finally {
+            Config.jdbc_network_timeout_ms = originalTimeoutMs;
+        }
+    }
+
+    @Test
+    public void testExecutorServiceReuse() throws SQLException {
+        long originalTimeoutMs = Config.jdbc_network_timeout_ms;
+        try {
+            // Verify ExecutorService reuse (Optimization 5)
+            Config.jdbc_network_timeout_ms = 5000;
+
+            // Collect all Executor instances passed to setNetworkTimeout
+            final java.util.Set<Executor> executors = new java.util.HashSet<>();
+
+            new Expectations() {
+                {
+                    // Record all Executor instances
+                    connection.setNetworkTimeout((Executor) any, 5000);
+                    minTimes = 3;  // Expect 3 calls
+                    result = new Delegate() {
+                        void setNetworkTimeout(Executor executor, long milliseconds) {
+                            executors.add(executor);
+                        }
+                    };
+
+                    connection.getMetaData().getCatalogs();
+                    result = dbResult;
+                    minTimes = 0;
+                }
+            };
+
+            JDBCMetadata jdbcMetadata = new JDBCMetadata(properties, "catalog", dataSource);
+
+            // Call getConnection multiple times
+            dbResult.beforeFirst();
+            jdbcMetadata.listDbNames(new ConnectContext());
+
+            dbResult.beforeFirst();
+            jdbcMetadata.listDbNames(new ConnectContext());
+
+            dbResult.beforeFirst();
+            jdbcMetadata.listDbNames(new ConnectContext());
+
+            // Verify: 3 calls should use the same Executor instance (shared static Executor)
+            // This avoids creating new Executor each time, saving resources
+            Assertions.assertEquals(1, executors.size(),
+                    "Should reuse the same ExecutorService instance for multiple calls");
+            Assertions.assertNotNull(executors.iterator().next(),
+                    "Executor should be the shared static instance");
+
+        } finally {
+            Config.jdbc_network_timeout_ms = originalTimeoutMs;
+        }
+    }
+
+    @Test
+    public void testGetTableResultSetClosed() throws SQLException {
+        // Test that ResultSet is properly closed after getTable() to prevent cursor leaks
+        // This is a regression test for ORA-01000: maximum open cursors exceeded
+
+        // Create a mock ResultSet that tracks whether close() was called
+        final boolean[] closed = {false};
+        MockResultSet trackableColumnResult = new MockResultSet("columns") {
+            @Override
+            public void close() throws SQLException {
+                closed[0] = true;
+                super.close();
+            }
+        };
+        trackableColumnResult.addColumn("DATA_TYPE",
+                Arrays.asList(Types.INTEGER, Types.VARCHAR));
+        trackableColumnResult.addColumn("TYPE_NAME",
+                Arrays.asList("INTEGER", "VARCHAR"));
+        trackableColumnResult.addColumn("COLUMN_SIZE", Arrays.asList(4, 100));
+        trackableColumnResult.addColumn("DECIMAL_DIGITS", Arrays.asList(0, 0));
+        trackableColumnResult.addColumn("COLUMN_NAME", Arrays.asList("id", "name"));
+        trackableColumnResult.addColumn("IS_NULLABLE", Arrays.asList("NO", "YES"));
+
+        new Expectations() {
+            {
+                dataSource.getConnection();
+                result = connection;
+                minTimes = 0;
+
+                connection.getMetaData().getColumns("test", null, "trackable_tbl", "%");
+                result = trackableColumnResult;
+                minTimes = 1;
+            }
+        };
+
+        JDBCMetadata jdbcMetadata = new JDBCMetadata(properties, "catalog", dataSource);
+
+        // Call getTable which should properly close the ResultSet
+        Table table = jdbcMetadata.getTable(new ConnectContext(), "test", "trackable_tbl");
+
+        // Verify table was retrieved successfully
+        Assertions.assertNotNull(table, "Table should be retrieved successfully");
+        Assertions.assertTrue(table instanceof JDBCTable, "Table should be JDBCTable");
+
+        // Most importantly: verify ResultSet was closed
+        // This prevents cursor leaks (ORA-01000 in Oracle)
+        Assertions.assertTrue(closed[0], "ResultSet must be closed after getTable() to prevent cursor leaks");
     }
 }

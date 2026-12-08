@@ -18,6 +18,10 @@
 #include "util/brpc_stub_cache.h"
 
 #include <gtest/gtest.h>
+#include <testutil/assert.h>
+
+#include "runtime/exec_env.h"
+#include "util/failpoint/fail_point.h"
 
 namespace starrocks {
 
@@ -25,10 +29,28 @@ class BrpcStubCacheTest : public testing::Test {
 public:
     BrpcStubCacheTest() = default;
     ~BrpcStubCacheTest() override = default;
+    void SetUp() override {
+        _saved_brpc_max_connections_per_server = config::brpc_max_connections_per_server;
+        _saved_brpc_stub_expire_s = config::brpc_stub_expire_s;
+        config::brpc_max_connections_per_server = 1;
+        _env._pipeline_timer = new pipeline::PipelineTimer();
+        ASSERT_OK(_env._pipeline_timer->start());
+    }
+    void TearDown() override {
+        delete _env._pipeline_timer;
+        _env._pipeline_timer = nullptr;
+        config::brpc_max_connections_per_server = _saved_brpc_max_connections_per_server;
+        config::brpc_stub_expire_s = _saved_brpc_stub_expire_s;
+    }
+
+private:
+    ExecEnv _env;
+    int32_t _saved_brpc_max_connections_per_server = 0;
+    int32_t _saved_brpc_stub_expire_s = 0;
 };
 
 TEST_F(BrpcStubCacheTest, normal) {
-    BrpcStubCache cache;
+    BrpcStubCache cache(&_env);
     TNetworkAddress address;
     address.hostname = "127.0.0.1";
     address.port = 123;
@@ -44,7 +66,7 @@ TEST_F(BrpcStubCacheTest, normal) {
 }
 
 TEST_F(BrpcStubCacheTest, invalid) {
-    BrpcStubCache cache;
+    BrpcStubCache cache(&_env);
     TNetworkAddress address;
     address.hostname = "invalid.cm.invalid";
     address.port = 123;
@@ -53,7 +75,7 @@ TEST_F(BrpcStubCacheTest, invalid) {
 }
 
 TEST_F(BrpcStubCacheTest, reset) {
-    BrpcStubCache cache;
+    BrpcStubCache cache(&_env);
     TNetworkAddress address;
     address.hostname = "127.0.0.1";
     address.port = 123;
@@ -65,6 +87,108 @@ TEST_F(BrpcStubCacheTest, reset) {
     auto istub2 = stub1->stub();
 
     ASSERT_NE(istub1, istub2);
+}
+
+TEST_F(BrpcStubCacheTest, test_http_stub) {
+    HttpBrpcStubCache cache;
+    TNetworkAddress address;
+    address.hostname = "127.0.0.1";
+    address.port = 123;
+    auto stub1 = cache.get_http_stub(address);
+    ASSERT_NE(nullptr, *stub1);
+    address.port = 124;
+    auto stub2 = cache.get_http_stub(address);
+    ASSERT_NE(nullptr, *stub2);
+    ASSERT_NE(*stub1, *stub2);
+    address.port = 123;
+    auto stub3 = cache.get_http_stub(address);
+    ASSERT_NE(nullptr, *stub3);
+    ASSERT_EQ(*stub1, *stub3);
+
+    address.hostname = "invalid.cm.invalid";
+    auto stub4 = cache.get_http_stub(address);
+    ASSERT_EQ(nullptr, *stub4);
+}
+
+TEST_F(BrpcStubCacheTest, test_cleanup) {
+    config::brpc_stub_expire_s = 1;
+    BrpcStubCache cache(&_env);
+    TNetworkAddress address;
+    address.hostname = "127.0.0.1";
+    address.port = 123;
+    auto stub1 = cache.get_stub(address);
+    ASSERT_NE(nullptr, stub1);
+    auto stub2 = cache.get_stub(address);
+    ASSERT_EQ(stub2, stub1);
+
+    sleep(2);
+    auto stub3 = cache.get_stub(address);
+    ASSERT_NE(stub3, stub1);
+}
+
+TEST_F(BrpcStubCacheTest, test_http_cleanup) {
+    config::brpc_stub_expire_s = 1;
+    HttpBrpcStubCache cache;
+    TNetworkAddress address;
+    address.hostname = "127.0.0.1";
+    address.port = 123;
+    auto stub1 = cache.get_http_stub(address);
+    ASSERT_NE(nullptr, *stub1);
+    auto stub2 = cache.get_http_stub(address);
+    ASSERT_EQ(*stub2, *stub1);
+
+    sleep(2);
+    auto stub3 = cache.get_http_stub(address);
+    ASSERT_NE(*stub3, *stub1);
+}
+
+TEST_F(BrpcStubCacheTest, test_destructor_joins_inflight_cleanup_tasks) {
+    config::brpc_stub_expire_s = 1;
+    auto cache = std::make_unique<BrpcStubCache>(&_env);
+    TNetworkAddress address;
+    address.hostname = "127.0.0.1";
+    address.port = 123;
+    auto stub = cache->get_stub(address);
+    ASSERT_NE(nullptr, stub);
+
+    cache.reset();
+
+    auto cache2 = std::make_unique<BrpcStubCache>(&_env);
+    auto fresh_stub = cache2->get_stub(address);
+    ASSERT_NE(nullptr, fresh_stub);
+}
+
+TEST_F(BrpcStubCacheTest, test_active_access_keeps_stub_alive_across_expire_window) {
+    config::brpc_stub_expire_s = 2;
+    BrpcStubCache cache(&_env);
+    TNetworkAddress address;
+    address.hostname = "127.0.0.1";
+    address.port = 123;
+    auto stub1 = cache.get_stub(address);
+    ASSERT_NE(nullptr, stub1);
+
+    for (int i = 0; i < 3; ++i) {
+        sleep(1);
+        auto stub = cache.get_stub(address);
+        ASSERT_EQ(stub1, stub) << "stub must not be evicted while being accessed";
+    }
+}
+
+TEST_F(BrpcStubCacheTest, test_http_active_access_keeps_stub_alive_across_expire_window) {
+    config::brpc_stub_expire_s = 2;
+    HttpBrpcStubCache cache;
+    TNetworkAddress address;
+    address.hostname = "127.0.0.1";
+    address.port = 123;
+    auto stub1 = cache.get_http_stub(address);
+    ASSERT_NE(nullptr, *stub1);
+
+    for (int i = 0; i < 3; ++i) {
+        sleep(1);
+        auto stub = cache.get_http_stub(address);
+        ASSERT_NE(nullptr, *stub);
+        ASSERT_EQ(*stub1, *stub) << "http stub must not be evicted while being accessed";
+    }
 }
 
 } // namespace starrocks

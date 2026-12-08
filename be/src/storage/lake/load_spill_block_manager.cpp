@@ -87,6 +87,39 @@ LoadSpillBlockManager::~LoadSpillBlockManager() {
     _block_container.reset();
 }
 
+Status LoadSpillBlockManager::clear_parent_path() {
+    // Skip cleanup if no remote block was ever acquired: a purely local spill never creates the
+    // remote parent directory, so acquiring a dir and issuing a remote delete would be wasted work.
+    if (!_used_remote_block.load(std::memory_order_relaxed)) {
+        return Status::OK();
+    }
+    // Release all spill blocks first. Their backing files are removed synchronously by
+    // ~FileBlockContainer() (which was created with skip_parent_path_deletion=true, so it only
+    // deletes the block file, not the parent dir). Without this, delete_dir() below runs while the
+    // block files still exist, sees a non-empty directory, and leaves an orphaned <load_id>/ dir marker.
+    _block_container.reset();
+    // _remote_dir_manager is initialized in init(), skip cleanup if init() was not called or failed
+    Status status = Status::OK();
+    if (_remote_dir_manager != nullptr) {
+        spill::AcquireDirOptions acquire_dir_opts;
+        acquire_dir_opts.data_size = 1; // just need acquire a dir
+        auto dir_st = _remote_dir_manager->acquire_writable_dir(acquire_dir_opts);
+        if (!dir_st.ok()) {
+            LOG(WARNING) << "Failed to acquire dir for clearing load spill parent path, load_id=" << print_id(_load_id)
+                         << ", error=" << dir_st.status();
+            return dir_st.status();
+        }
+        auto dir = std::move(dir_st).value();
+        std::string parent_path = dir->dir() + "/" + print_id(_load_id);
+        status = dir->fs()->delete_dir(parent_path);
+        if (!status.ok() && !status.is_not_found()) {
+            LOG(WARNING) << "Failed to clear load spill parent path, load_id=" << print_id(_load_id)
+                         << ", error=" << status;
+        }
+    }
+    return status;
+}
+
 Status LoadSpillBlockManager::init() {
     // init remote block manager
     std::vector<std::shared_ptr<spill::Dir>> remote_dirs;
@@ -123,7 +156,16 @@ StatusOr<spill::BlockPtr> LoadSpillBlockManager::acquire_block(size_t block_size
     opts.name = "load_spill";
     opts.block_size = block_size;
     opts.force_remote = force_remote;
-    return _block_manager->acquire_block(opts);
+    // Defer parent path deletion to LoadSpillBlockManager::~LoadSpillBlockManager(),
+    // so the directory is only removed after all spill files have been cleaned up.
+    opts.skip_parent_path_deletion = true;
+    ASSIGN_OR_RETURN(auto block, _block_manager->acquire_block(opts));
+    if (block->is_remote()) {
+        // Remember that at least one remote block exists so clear_parent_path() knows the remote
+        // parent directory may need cleanup.
+        _used_remote_block.store(true, std::memory_order_relaxed);
+    }
+    return block;
 }
 
 // return Block to BlockManager

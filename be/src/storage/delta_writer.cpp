@@ -14,6 +14,7 @@
 
 #include "storage/delta_writer.h"
 
+#include <mutex>
 #include <utility>
 
 #include "common/tracer.h"
@@ -556,6 +557,7 @@ Status DeltaWriter::manual_flush() {
 }
 
 Status DeltaWriter::flush_memtable_async(bool eos) {
+    DeferOp defer([this] { _mem_table.reset(); });
     _last_write_ts = 0;
     _write_buffer_size = 0;
     // _mem_table is nullptr means write() has not been called
@@ -728,6 +730,23 @@ Status DeltaWriter::commit() {
         break;
     }
 
+    // Exactly one thread runs the commit body. Two SegmentFlushTask threads
+    // can reach this point concurrently for the same DeltaWriter when the
+    // upstream sends a duplicate tablet_writer_add_segment(eos=true) (e.g.
+    // a brpc retry on an unstable peer link) and SegmentFlushToken
+    // dispatches the duplicates in parallel. Concurrent duplicate callers
+    // block inside std::call_once until the first invocation completes
+    // and then return the captured _commit_result. This makes duplicate
+    // commit() calls observably idempotent: both threads return OK on
+    // success, or both return the same error on failure, with no transient
+    // "in progress" status leaking to callers such as SegmentFlushTask::run
+    // (which would otherwise cancel the writer on any non-OK return and
+    // convert a successful commit into a reported failure on the primary).
+    std::call_once(_commit_once, [this] { _commit_result = _do_commit_body(); });
+    return _commit_result;
+}
+
+Status DeltaWriter::_do_commit_body() {
     MonotonicStopWatch watch;
     watch.start();
     if (auto st = _flush_token->wait(); UNLIKELY(!st.ok())) {

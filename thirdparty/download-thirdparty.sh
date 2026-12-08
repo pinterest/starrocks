@@ -293,6 +293,10 @@ if [ ! -f $PATCHED_MARK ] && [ $LZ4_SOURCE == "lz4-1.7.5" ]; then
     patch -p0 < $TP_PATCH_DIR/lz4-1.7.5.patch
     touch $PATCHED_MARK
 fi
+if [ ! -f $PATCHED_MARK ] && [ $LZ4_SOURCE == "lz4-1.9.4" ]; then
+    patch -p1 < $TP_PATCH_DIR/lz4-1.9.4-pr1268.patch
+    touch $PATCHED_MARK
+fi
 cd -
 echo "Finished patching $LZ4_SOURCE"
 
@@ -513,6 +517,18 @@ fi
 echo "Finished patching $RAPIDJSON_SOURCE"
 cd -
 
+# patch opentelemetry
+cd $TP_SOURCE_DIR/$OPENTELEMETRY_SOURCE
+if [ ! -f $PATCHED_MARK ] && [ $OPENTELEMETRY_SOURCE = "opentelemetry-cpp-1.2.0" ]; then
+    # thrift 0.24.0 dropped <boost/numeric/conversion/cast.hpp> from
+    # TTransportException.h, which used to drag in <unistd.h>. The jaeger
+    # exporter calls ::close via THRIFT_CLOSESOCKET, so include it directly.
+    patch -p1 < $TP_PATCH_DIR/opentelemetry-cpp-1.2.0-thrift-0.24-unistd.patch
+    touch $PATCHED_MARK
+fi
+echo "Finished patching $OPENTELEMETRY_SOURCE"
+cd -
+
 # patch arrow
 if [[ -d $TP_SOURCE_DIR/$ARROW_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$ARROW_SOURCE
@@ -621,4 +637,17 @@ if [[ -d $TP_SOURCE_DIR/$CCTZ_SOURCE ]] ; then
     fi
     cd -
     echo "Finished patching $CCTZ_SOURCE"
+fi
+
+#patch libhdfs
+# libhdfs is build by -fhidden. we need access hidden symbol getJNIEnv
+if [[ -d $TP_SOURCE_DIR/$HADOOPSRC_SOURCE ]] ; then
+    cd $TP_SOURCE_DIR/$HADOOPSRC_SOURCE
+    if [ ! -f "$PATCHED_MARK" ] && [[ $HADOOPSRC_SOURCE == "hadoop-3.4.2-src" ]] ; then
+        patch -p1 < "$TP_PATCH_DIR/hadoop-3.4.2-src.patch"
+        patch -p1 < "$TP_PATCH_DIR/hadoop-3.4.2-src-jni-crash.patch"
+        touch "$PATCHED_MARK"
+    fi
+    cd -
+    echo "Finished patching $HADOOPSRC_SOURCE"
 fi

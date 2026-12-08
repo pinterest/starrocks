@@ -47,6 +47,7 @@ import com.starrocks.analysis.LimitElement;
 import com.starrocks.analysis.LiteralExpr;
 import com.starrocks.analysis.MatchExpr;
 import com.starrocks.analysis.OrderByElement;
+import com.starrocks.analysis.Parameter;
 import com.starrocks.analysis.ParseNode;
 import com.starrocks.analysis.SlotRef;
 import com.starrocks.analysis.StringLiteral;
@@ -76,6 +77,7 @@ import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MysqlTable;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.PartitionKey;
@@ -88,6 +90,7 @@ import com.starrocks.common.util.ParseUtil;
 import com.starrocks.common.util.PrintableMap;
 import com.starrocks.common.util.SqlCredentialRedactor;
 import com.starrocks.credential.CredentialUtil;
+import com.starrocks.mysql.privilege.AuthPlugin;
 import com.starrocks.sql.ast.AlterStorageVolumeStmt;
 import com.starrocks.sql.ast.AlterUserStmt;
 import com.starrocks.sql.ast.ArrayExpr;
@@ -185,6 +188,7 @@ public class AstToStringBuilder {
     }
 
     public static class AST2StringBuilderVisitor implements AstVisitor<String, Void> {
+        private static final String MASKED_AUTH_TEXT = "*XXX";
 
         // when you want to get the full string of a functionCallExpr set it true
         // when you just want to a function name as its alias set it false
@@ -242,26 +246,39 @@ public class AstToStringBuilder {
                 return sb;
             }
 
+            String authString = authOption.getAuthString();
+            String printedAuthString = shouldHideAuthString(authOption) ? MASKED_AUTH_TEXT : authString;
+
             if (!Strings.isNullOrEmpty(authOption.getAuthPlugin())) {
                 sb.append(" IDENTIFIED WITH ").append(authOption.getAuthPlugin());
-                if (!Strings.isNullOrEmpty(authOption.getAuthString())) {
+                if (!Strings.isNullOrEmpty(authString)) {
                     if (authOption.isPasswordPlain()) {
                         sb.append(" BY '");
                     } else {
                         sb.append(" AS '");
                     }
-                    sb.append(authOption.getAuthString()).append("'");
+                    sb.append(printedAuthString).append("'");
                 }
             } else {
-                if (!Strings.isNullOrEmpty(authOption.getAuthString())) {
+                if (!Strings.isNullOrEmpty(authString)) {
                     if (authOption.isPasswordPlain()) {
-                        sb.append(" IDENTIFIED BY '").append("*XXX").append("'");
+                        sb.append(" IDENTIFIED BY '").append(printedAuthString).append("'");
                     } else {
-                        sb.append(" IDENTIFIED BY PASSWORD '").append(authOption.getAuthString()).append("'");
+                        sb.append(" IDENTIFIED BY PASSWORD '").append(printedAuthString).append("'");
                     }
                 }
             }
             return sb;
+        }
+
+        private boolean shouldHideAuthString(UserAuthOption authOption) {
+            if (!hideCredential || Strings.isNullOrEmpty(authOption.getAuthString())) {
+                return false;
+            }
+            if (Strings.isNullOrEmpty(authOption.getAuthPlugin())) {
+                return true;
+            }
+            return !AuthPlugin.Server.AUTHENTICATION_LDAP_SIMPLE.name().equalsIgnoreCase(authOption.getAuthPlugin());
         }
 
         @Override
@@ -1212,13 +1229,15 @@ public class AstToStringBuilder {
                 }
                 sb.append(")");
             } else if (IGNORE_NULL_WINDOW_FUNCTION.contains(functionName)) {
-                List<String> p = node.getChildren().stream().map(child -> {
-                    String str = visit(child);
-                    if (child instanceof SlotRef && node.getIgnoreNulls()) {
+                List<Expr> children = node.getChildren();
+                List<String> p = new ArrayList<>();
+                for (int i = 0; i < children.size(); i++) {
+                    String str = visit(children.get(i));
+                    if (i == 0 && node.getIgnoreNulls()) {
                         str += " ignore nulls";
                     }
-                    return str;
-                }).collect(Collectors.toList());
+                    p.add(str);
+                }
                 sb.append(Joiner.on(", ").join(p)).append(")");
             } else {
                 List<String> p = node.getChildren().stream().map(this::visit).collect(Collectors.toList());
@@ -1525,9 +1544,17 @@ public class AstToStringBuilder {
         protected String printWithParentheses(ParseNode node) {
             if (node instanceof SlotRef || node instanceof LiteralExpr) {
                 return visit(node);
-            } else {
-                return "(" + visit(node) + ")";
             }
+
+            if (node instanceof Parameter) {
+                Parameter parameter = (Parameter) node;
+                Expr expr = parameter.getExpr();
+                if ((expr instanceof SlotRef || expr instanceof LiteralExpr)) {
+                    return visit(node);
+                }
+            }
+
+            return "(" + visit(node) + ")";
         }
 
         // --------------------------------------------Storage volume Statement ----------------------------------------
@@ -1954,6 +1981,19 @@ public class AstToStringBuilder {
         createTableSql.append(String.join(",\n", columns))
                 .append("\n)");
 
+        // Primary key
+        if (table.isPaimonTable()) {
+            PaimonTable paimonTable = (PaimonTable) table;
+            List<String> primaryKeys = paimonTable.getPrimaryKeyColumnNames();
+            if (!primaryKeys.isEmpty()) {
+                createTableSql.append("\nPRIMARY KEY (");
+                createTableSql.append(primaryKeys.stream()
+                        .map(key -> "`" + key + "`")
+                        .collect(Collectors.joining(", ")));
+                createTableSql.append(")");
+            }
+        }
+
         // Partition column names
         List<String> partitionNames;
         if (table.getType() != JDBC && !table.isUnPartitioned()) {
@@ -2018,7 +2058,11 @@ public class AstToStringBuilder {
         StringBuilder sb = new StringBuilder();
         sb.append("  `").append(column.getName()).append("` ");
         sb.append(column.getType().toSql());
-        sb.append(" DEFAULT NULL");
+        if (!column.isAllowNull()) {
+            sb.append(" NOT NULL");
+        } else {
+            sb.append(" DEFAULT NULL");
+        }
 
         if (!Strings.isNullOrEmpty(column.getComment())) {
             sb.append(" COMMENT \"").append(column.getDisplayComment()).append("\"");

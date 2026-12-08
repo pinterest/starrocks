@@ -55,7 +55,6 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -83,6 +82,8 @@ public class AnalyzeMgr implements Writable {
 
     // ConnectContext of all currently running analyze tasks
     private final Map<Long, ConnectContext> connectionMap = Maps.newConcurrentMap();
+    // Cancellation markers for analyze tasks. Used to make KILL ANALYZE deterministic even if it misses the SQL window.
+    private final Set<Long> cancelledAnalyzeIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
     // only first load of table will trigger analyze, so we don't need limit thread pool queue size
     private static final ExecutorService ANALYZE_TASK_THREAD_POOL = ThreadPoolManager.newDaemonFixedThreadPool(
             Config.statistic_analyze_task_pool_size, Integer.MAX_VALUE,
@@ -498,14 +499,24 @@ public class AnalyzeMgr implements Writable {
 
         Set<Long> tableIdHasDeleted = new HashSet<>(basicStatsMetaMap.keySet());
         tableIdHasDeleted.removeAll(tables);
+        if (tableIdHasDeleted.isEmpty()) {
+            return;
+        }
+
+        int exprLimit = Config.expr_children_limit / 2;
+        List<Long> batchTableIds = tableIdHasDeleted.stream()
+                .distinct()
+                .limit(exprLimit)
+                .collect(Collectors.toList());
 
         ConnectContext statsConnectCtx = StatisticUtils.buildConnectContext();
         try (var guard = statsConnectCtx.bindScope()) {
             statsConnectCtx.setStatisticsConnection(true);
+            statsConnectCtx.getSessionVariable().setExprChildrenLimit(batchTableIds.size() * 3);
 
-            dropBasicStatsMetaAndData(statsConnectCtx, tableIdHasDeleted);
-            dropHistogramStatsMetaAndData(statsConnectCtx, tableIdHasDeleted);
-            dropMultiColumnStatsMetaAndData(statsConnectCtx, tableIdHasDeleted);
+            dropBasicStatsMetaAndData(statsConnectCtx, batchTableIds);
+            dropHistogramStatsMetaAndData(statsConnectCtx, batchTableIds);
+            dropMultiColumnStatsMetaAndData(statsConnectCtx, batchTableIds);
         }
     }
 
@@ -514,9 +525,10 @@ public class AnalyzeMgr implements Writable {
         for (Map.Entry<StatsMetaKey, ExternalBasicStatsMeta> entry : externalBasicStatsMetaMap.entrySet()) {
             StatsMetaKey tableKey = entry.getKey();
             try {
-                Table table = GlobalStateMgr.getCurrentState().getMetadataMgr()
-                        .getTable(new ConnectContext(), tableKey.getCatalogName(), tableKey.getDbName(), tableKey.getTableName());
-                if (table == null) {
+                boolean exists = GlobalStateMgr.getCurrentState().getMetadataMgr()
+                        .tableExists(new ConnectContext(), tableKey.getCatalogName(), tableKey.getDbName(),
+                                tableKey.getTableName());
+                if (!exists) {
                     LOG.warn("Table {}.{}.{} not exists, clear it's statistics", tableKey.getCatalogName(),
                             tableKey.getDbName(), tableKey.getTableName());
                     droppedTables.add(tableKey);
@@ -704,68 +716,93 @@ public class AnalyzeMgr implements Writable {
         }
     }
 
-    public void dropBasicStatsMetaAndData(ConnectContext statsConnectCtx, Set<Long> tableIdHasDeleted) {
+    public void dropBasicStatsMetaAndData(ConnectContext statsConnectCtx, List<Long> tableIds) {
         StatisticExecutor statisticExecutor = new StatisticExecutor();
         try (var guard = statsConnectCtx.bindScope()) {
-            for (Long tableId : tableIdHasDeleted) {
-                BasicStatsMeta basicStatsMeta = basicStatsMetaMap.get(tableId);
-                if (basicStatsMeta == null) {
-                    continue;
-                }
-                // Both types of tables need to be deleted, because there may have been a switch of
-                // collecting statistics types, leaving some discarded statistics data.
-                statisticExecutor.dropTableStatistics(statsConnectCtx, tableId, StatsConstants.AnalyzeType.SAMPLE);
-                statisticExecutor.dropTableStatistics(statsConnectCtx, tableId, StatsConstants.AnalyzeType.FULL);
+            if (tableIds == null || tableIds.isEmpty()) {
+                return;
+            }
+            List<Long> distinctTableIds = tableIds.stream().distinct().collect(Collectors.toList());
+            List<BasicStatsMeta> metasToRemove = distinctTableIds.stream()
+                    .map(basicStatsMetaMap::get)
+                    .filter(java.util.Objects::nonNull)
+                    .collect(Collectors.toList());
+            if (metasToRemove.isEmpty()) {
+                return;
+            }
 
-                statisticExecutor.dropTableMultiColumnStatistics(statsConnectCtx, tableId);
-                GlobalStateMgr.getCurrentState().getEditLog().logRemoveBasicStatsMeta(basicStatsMetaMap.get(tableId));
-                basicStatsMetaMap.remove(tableId);
+            // Both types of tables need to be deleted, because there may have been a switch of
+            // collecting statistics types, leaving some discarded statistics data.
+            boolean sampleOk = statisticExecutor.dropTableStatistics(statsConnectCtx, distinctTableIds,
+                    StatsConstants.AnalyzeType.SAMPLE);
+            boolean fullOk = statisticExecutor.dropTableStatistics(statsConnectCtx, distinctTableIds,
+                    StatsConstants.AnalyzeType.FULL);
+            if (sampleOk && fullOk) {
+                GlobalStateMgr.getCurrentState().getEditLog().logRemoveBasicStatsMetaBatch(metasToRemove);
+                for (BasicStatsMeta meta : metasToRemove) {
+                    basicStatsMetaMap.remove(meta.getTableId());
+                }
             }
         }
     }
 
-    public void dropHistogramStatsMetaAndData(ConnectContext statsConnectCtx, Set<Long> tableIdHasDeleted) {
-        Map<Long, List<String>> expireHistogram = new HashMap<>();
-        for (Pair<Long, String> entry : histogramStatsMetaMap.keySet()) {
-            if (tableIdHasDeleted.contains(entry.first)) {
-                if (expireHistogram.containsKey(entry.first)) {
-                    expireHistogram.get(entry.first).add(entry.second);
-                } else {
-                    expireHistogram.put(entry.first, Lists.newArrayList(entry.second));
-                }
-            }
+    public void dropHistogramStatsMetaAndData(ConnectContext statsConnectCtx, List<Long> tableIds) {
+        if (tableIds == null || tableIds.isEmpty()) {
+            return;
+        }
+        List<Long> distinctTableIdsToDelete = tableIds.stream().distinct().collect(Collectors.toList());
+        StatisticExecutor statisticExecutor = new StatisticExecutor();
+        boolean ok = statisticExecutor.dropHistogramByTableIds(statsConnectCtx, distinctTableIdsToDelete);
+        if (!ok) {
+            return;
         }
 
-        for (Map.Entry<Long, List<String>> histogramItem : expireHistogram.entrySet()) {
-            StatisticExecutor statisticExecutor = new StatisticExecutor();
-            statisticExecutor.dropHistogram(statsConnectCtx, histogramItem.getKey(), histogramItem.getValue());
-
-            for (String histogramColumn : histogramItem.getValue()) {
-                Pair<Long, String> histogramKey = new Pair<>(histogramItem.getKey(), histogramColumn);
-                GlobalStateMgr.getCurrentState().getEditLog()
-                        .logRemoveHistogramStatsMeta(histogramStatsMetaMap.get(histogramKey));
-                histogramStatsMetaMap.remove(histogramKey);
+        Set<Long> tableIdSet = new HashSet<>(distinctTableIdsToDelete);
+        List<Pair<Long, String>> keysToRemove = new ArrayList<>();
+        List<HistogramStatsMeta> metasToRemove = new ArrayList<>();
+        for (Map.Entry<Pair<Long, String>, HistogramStatsMeta> entry : histogramStatsMetaMap.entrySet()) {
+            if (tableIdSet.contains(entry.getKey().first)) {
+                keysToRemove.add(entry.getKey());
+                metasToRemove.add(entry.getValue());
             }
+        }
+        if (metasToRemove.isEmpty()) {
+            return;
+        }
+        GlobalStateMgr.getCurrentState().getEditLog().logRemoveHistogramStatsMetaBatch(metasToRemove);
+        for (Pair<Long, String> key : keysToRemove) {
+            histogramStatsMetaMap.remove(key);
         }
     }
 
-    public void dropMultiColumnStatsMetaAndData(ConnectContext statsConnectCtx, Set<Long> tableIdHasDeleted) {
+    public void dropMultiColumnStatsMetaAndData(ConnectContext statsConnectCtx, List<Long> tableIds) {
+        if (tableIds == null || tableIds.isEmpty()) {
+            return;
+        }
+        List<Long> distinctTableIdsToDelete = tableIds.stream().distinct().collect(Collectors.toList());
+        StatisticExecutor statisticExecutor = new StatisticExecutor();
+        boolean ok = statisticExecutor.dropTableMultiColumnStatistics(statsConnectCtx, distinctTableIdsToDelete);
+        if (!ok) {
+            return;
+        }
+
+        Set<Long> tableIdSet = new HashSet<>(distinctTableIdsToDelete);
         List<MultiColumnStatsKey> keysToRemove = new ArrayList<>();
-
+        List<MultiColumnStatsMeta> metasToRemove = new ArrayList<>();
         for (Map.Entry<MultiColumnStatsKey, MultiColumnStatsMeta> entry : multiColumnStatsMetaMap.entrySet()) {
             MultiColumnStatsKey key = entry.getKey();
-            MultiColumnStatsMeta value = entry.getValue();
-
-            StatisticExecutor statisticExecutor = new StatisticExecutor();
-
-            if (tableIdHasDeleted.contains(key.tableId)) {
-                statisticExecutor.dropTableMultiColumnStatistics(statsConnectCtx, key.tableId);
-                GlobalStateMgr.getCurrentState().getEditLog().logRemoveMultiColumnStatsMeta(value);
+            if (tableIdSet.contains(key.tableId)) {
                 keysToRemove.add(key);
+                metasToRemove.add(entry.getValue());
             }
         }
-
-        keysToRemove.forEach(multiColumnStatsMetaMap::remove);
+        if (metasToRemove.isEmpty()) {
+            return;
+        }
+        GlobalStateMgr.getCurrentState().getEditLog().logRemoveMultiColumnStatsMetaBatch(metasToRemove);
+        for (MultiColumnStatsKey key : keysToRemove) {
+            multiColumnStatsMetaMap.remove(key);
+        }
     }
 
     public void dropExternalBasicStatsMetaAndData(String catalogName, String dbName, String tableName) {
@@ -809,6 +846,7 @@ public class AnalyzeMgr implements Writable {
 
     public void unregisterConnection(long analyzeID, boolean killExecutor) {
         ConnectContext context = connectionMap.remove(analyzeID);
+        cancelledAnalyzeIds.remove(analyzeID);
         if (killExecutor) {
             if (context != null) {
                 context.kill(false, "kill analyze unregisterConnection");
@@ -820,11 +858,15 @@ public class AnalyzeMgr implements Writable {
 
     public void killConnection(long analyzeID) {
         ConnectContext context = connectionMap.get(analyzeID);
-        if (context != null) {
-            context.kill(false, USER_CANCEL_MESSAGE);
-        } else {
+        if (context == null) {
             throw new SemanticException("There is no running task with analyzeId " + analyzeID);
         }
+        cancelledAnalyzeIds.add(analyzeID);
+        context.kill(false, USER_CANCEL_MESSAGE);
+    }
+
+    public boolean isAnalyzeCancelled(long analyzeID) {
+        return cancelledAnalyzeIds.contains(analyzeID);
     }
 
     public void killAllPendingTasks() {

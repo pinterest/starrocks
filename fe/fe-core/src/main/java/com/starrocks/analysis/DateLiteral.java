@@ -36,7 +36,6 @@ package com.starrocks.analysis;
 
 import com.google.common.base.Preconditions;
 import com.starrocks.catalog.PrimitiveType;
-import com.starrocks.catalog.ScalarType;
 import com.starrocks.catalog.Type;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.util.DateUtils;
@@ -207,9 +206,12 @@ public class DateLiteral extends LiteralExpr {
     public boolean isMinValue() {
         switch (type.getPrimitiveType()) {
             case DATE:
-                return this.getStringValue().compareTo(MIN_DATE.getStringValue()) == 0;
+                return this.year == MIN_DATE.year && this.month == MIN_DATE.month && this.day == MIN_DATE.day;
             case DATETIME:
-                return this.getStringValue().compareTo(MIN_DATETIME.getStringValue()) == 0;
+                return this.year == MIN_DATETIME.year && this.month == MIN_DATETIME.month
+                        && this.day == MIN_DATETIME.day && this.hour == MIN_DATETIME.hour
+                        && this.minute == MIN_DATETIME.minute && this.second == MIN_DATETIME.second
+                        && this.microsecond == MIN_DATETIME.microsecond;
             default:
                 return false;
         }
@@ -488,8 +490,6 @@ public class DateLiteral extends LiteralExpr {
                 }
                 if (len > 7) {
                     microsecond = data.getInt();
-                    // choose the highest scale to keep microsecond value
-                    type = ScalarType.createDecimalV2Type(6);
                 }
             } else {
                 copy(MIN_DATETIME);

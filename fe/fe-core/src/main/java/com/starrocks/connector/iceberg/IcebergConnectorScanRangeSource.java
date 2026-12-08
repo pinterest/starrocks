@@ -38,6 +38,7 @@ import com.starrocks.connector.PartitionUtil;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.planner.PartitionIdGenerator;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.thrift.TExpr;
 import com.starrocks.thrift.TExprMinMaxValue;
@@ -58,6 +59,7 @@ import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.StructLikeWrapper;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -81,6 +83,7 @@ import static com.starrocks.common.profile.Tracers.Module.EXTERNAL;
 
 public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
     private static final Logger LOG = LogManager.getLogger(IcebergConnectorScanRangeSource.class);
+
     private final IcebergTable table;
     private final TupleDescriptor desc;
     private final IcebergMORParams morParams;
@@ -88,7 +91,7 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
     private final AtomicLong partitionIdGen = new AtomicLong(0L);
 
     private final Map<Long, DescriptorTable.ReferencedPartitionInfo> referencedPartitions = new HashMap<>();
-    private final Map<StructLike, Long> partitionKeyToId = Maps.newHashMap();
+    private final Map<StructLikeWrapper, Long> partitionKeyToId = Maps.newHashMap();
 
     // spec_id -> Map(partition_field_index_in_partitionSpec, PartitionField)
     private final Map<Integer, BiMap<Integer, PartitionField>> indexToFieldCache = Maps.newHashMap();
@@ -100,21 +103,33 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
     private final Map<Integer, List<Integer>> indexesCache = Maps.newHashMap();
     private final Set<String> seenEqDeleteFiles = new HashSet<>();
     private final List<Integer> extendedColumnSlotIds = new ArrayList<>();
+    private final PartitionIdGenerator partitionIdGenerator;
 
     public IcebergConnectorScanRangeSource(IcebergTable table,
                                            RemoteFileInfoSource remoteFileInfoSource,
                                            IcebergMORParams morParams,
-                                           TupleDescriptor desc) {
+                                           TupleDescriptor desc,
+                                           PartitionIdGenerator partitionIdGenerator) {
         this.table = table;
         this.remoteFileInfoSource = remoteFileInfoSource;
         this.morParams = morParams;
         this.desc = desc;
+        this.partitionIdGenerator = partitionIdGenerator;
     }
 
     @Override
     public boolean sourceHasMoreOutput() {
-        try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.getScanFiles")) {
+        try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.hasMoreOutput")) {
             return remoteFileInfoSource.hasMoreOutput();
+        }
+    }
+
+    @Override
+    public void close() {
+        try {
+            remoteFileInfoSource.close();
+        } catch (Exception e) {
+            LOG.warn("close RemoteFileInfoSource failed", e);
         }
     }
 
@@ -195,10 +210,12 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
     protected THdfsScanRange buildScanRange(FileScanTask task, ContentFile<?> file, Long partitionId) throws AnalysisException {
         DescriptorTable.ReferencedPartitionInfo referencedPartitionInfo = referencedPartitions.get(partitionId);
         THdfsScanRange hdfsScanRange = new THdfsScanRange();
-        if (file.path().toString().startsWith(table.getTableLocation())) {
-            hdfsScanRange.setRelative_path(file.path().toString().substring(table.getTableLocation().length()));
+        String filePath = file.path().toString();
+        String tableLocation = table.getTableLocation();
+        if (isFileUnderTableLocation(filePath, tableLocation)) {
+            hdfsScanRange.setRelative_path(buildRelativePath(filePath, tableLocation));
         } else {
-            hdfsScanRange.setFull_path(file.path().toString());
+            hdfsScanRange.setFull_path(filePath);
         }
 
         hdfsScanRange.setOffset(file.content() == FileContent.DATA ? task.start() : 0);
@@ -210,11 +227,13 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
             isFirstSplit |= (file.splitOffsets().get(0) == hdfsScanRange.getOffset());
         }
 
-        if (!partitionSlotIdsCache.containsKey(file.specId())) {
-            hdfsScanRange.setPartition_id(-1);
-        } else {
+        ConnectContext context = ConnectContext.get();
+        if (context != null && context.getSessionVariable().getEnableIcebergIdentityColumnOptimize() &&
+                partitionSlotIdsCache.containsKey(file.specId())) {
             hdfsScanRange.setPartition_id(partitionId);
             hdfsScanRange.setIdentity_partition_slot_ids(partitionSlotIdsCache.get(file.specId()));
+        } else {
+            hdfsScanRange.setPartition_id(-1);
         }
 
         hdfsScanRange.setFile_length(file.fileSizeInBytes());
@@ -278,7 +297,14 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
     private long addPartition(FileScanTask task) throws AnalysisException {
         PartitionSpec spec = task.spec();
 
-        StructLike partition = task.partition();
+        if (!partitionSlotIdsCache.containsKey(spec.specId())) {
+            partitionSlotIdsCache.put(spec.specId(), buildPartitionSlotIds(task.spec()));
+        }
+
+        // Make sure the partition data with byte[], decimal value object etc. can get the same hash code.
+        StructLike origPartition = task.partition();
+        StructLikeWrapper partitionWrapper = StructLikeWrapper.forType(spec.partitionType());
+        StructLikeWrapper partition = partitionWrapper.copyFor(task.file().partition());
         if (partitionKeyToId.containsKey(partition)) {
             return partitionKeyToId.get(partition);
         }
@@ -288,8 +314,8 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
 
         List<Integer> partitionFieldIndexes = indexesCache.computeIfAbsent(spec.specId(),
                 ignore -> getPartitionFieldIndexes(spec, indexToPartitionField));
-        PartitionKey partitionKey = getPartitionKey(partition, task.spec(), partitionFieldIndexes, indexToPartitionField);
-        long partitionId = partitionIdGen.getAndIncrement();
+        PartitionKey partitionKey = getPartitionKey(origPartition, task.spec(), partitionFieldIndexes, indexToPartitionField);
+        long partitionId = partitionIdGenerator.getOrGenerate(partitionKey);
 
         Path filePath = new Path(URLDecoder.decode(task.file().path().toString(), StandardCharsets.UTF_8));
         DescriptorTable.ReferencedPartitionInfo referencedPartitionInfo =
@@ -298,10 +324,6 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
 
         partitionKeyToId.put(partition, partitionId);
         referencedPartitions.put(partitionId, referencedPartitionInfo);
-        if (!partitionSlotIdsCache.containsKey(spec.specId())) {
-            partitionSlotIdsCache.put(spec.specId(), buildPartitionSlotIds(task.spec()));
-        }
-
         return partitionId;
     }
 
@@ -322,11 +344,7 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
     }
 
     public BiMap<Integer, PartitionField> getIdentityPartitions(PartitionSpec partitionSpec) {
-        // TODO: expose transform information in Iceberg library
         BiMap<Integer, PartitionField> columns = HashBiMap.create();
-        if (!ConnectContext.get().getSessionVariable().getEnableIcebergIdentityColumnOptimize()) {
-            return columns;
-        }
         for (int i = 0; i < partitionSpec.fields().size(); i++) {
             PartitionField field = partitionSpec.fields().get(i);
             if (field.transform().isIdentity()) {
@@ -380,5 +398,39 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
 
     public Set<String> getSeenEqDeleteFiles() {
         return seenEqDeleteFiles;
+    }
+
+    private static boolean isFileUnderTableLocation(String filePath, String tableLocation) {
+        if (filePath == null || tableLocation == null || tableLocation.isEmpty()) {
+            LOG.warn("File path or table location is null or empty");
+            return false;
+        }
+        String normalizedTableLocation = normalizeTableLocation(tableLocation);
+        if (normalizedTableLocation.isEmpty()) {
+            LOG.warn("Normalized table location is empty");
+            return false;
+        }
+        String prefixWithSeparator = normalizedTableLocation + "/";
+        return filePath.startsWith(prefixWithSeparator);
+    }
+
+    private static String buildRelativePath(String filePath, String tableLocation) {
+        String normalizedTableLocation = normalizeTableLocation(tableLocation);
+        if (filePath.length() <= normalizedTableLocation.length()) {
+            LOG.warn("File path {} is shorter than table location {}", filePath, tableLocation);
+            return "";
+        }
+        return filePath.substring(normalizedTableLocation.length());
+    }
+
+    private static String normalizeTableLocation(String tableLocation) {
+        if (tableLocation == null || tableLocation.isEmpty()) {
+            LOG.warn("Table location is null or empty");
+            return "";
+        }
+        if (tableLocation.length() > 1 && tableLocation.charAt(tableLocation.length() - 1) == '/') {
+            return tableLocation.substring(0, tableLocation.length() - 1);
+        }
+        return tableLocation;
     }
 }

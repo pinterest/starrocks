@@ -39,6 +39,8 @@ import com.google.common.collect.Sets;
 import com.starrocks.analysis.AccessTestUtil;
 import com.starrocks.authentication.AuthenticationMgr;
 import com.starrocks.authorization.PrivilegeBuiltinConstants;
+import com.starrocks.catalog.InternalCatalog;
+import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.profile.Tracers;
@@ -50,13 +52,17 @@ import com.starrocks.mysql.MysqlEofPacket;
 import com.starrocks.mysql.MysqlErrPacket;
 import com.starrocks.mysql.MysqlOkPacket;
 import com.starrocks.mysql.MysqlSerializer;
+import com.starrocks.plugin.AuditEvent;
 import com.starrocks.plugin.AuditEvent.AuditEventBuilder;
 import com.starrocks.proto.PQueryStatistics;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.service.arrow.flight.sql.ArrowFlightSqlConnectProcessor;
+import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.DDLTestBase;
 import com.starrocks.sql.ast.PrepareStmt;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.UserIdentity;
+import com.starrocks.system.Frontend;
 import com.starrocks.thrift.TMasterOpRequest;
 import com.starrocks.thrift.TMasterOpResult;
 import com.starrocks.thrift.TUniqueId;
@@ -70,12 +76,16 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedConstruction;
+import org.mockito.Mockito;
 import org.xnio.StreamConnection;
 
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
@@ -438,6 +448,218 @@ public class ConnectProcessorTest extends DDLTestBase {
         Assertions.assertEquals(MysqlCommand.COM_QUERY, myContext.getCommand());
     }
 
+    // A forwarding follower never analyzes the statement, so its local parse tree still carries
+    // CTE aliases and unqualified names. When the Leader resolved the relations and shipped them
+    // back, the follower must log the Leader's list rather than its own inaccurate collection.
+    @Test
+    public void testQueriedRelationsPrefersLeaderResultWhenForwarded() throws Exception {
+        ConnectProcessor processor = new ConnectProcessor(new ConnectContext());
+
+        List<String> leaderRelations = Arrays.asList("default_catalog.k.leader_only_table");
+        TMasterOpResult leaderResult = new TMasterOpResult();
+        leaderResult.setQueried_relations(leaderRelations);
+
+        LeaderOpExecutor leaderOpExecutor = Mockito.mock(LeaderOpExecutor.class);
+        Mockito.when(leaderOpExecutor.getResult()).thenReturn(leaderResult);
+
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        Mockito.when(executor.getIsForwardToLeaderOrInit(false)).thenReturn(true);
+        Mockito.when(executor.getLeaderOpExecutor()).thenReturn(leaderOpExecutor);
+
+        // Local collection would yield default_catalog.testDb1.testTable1, but the Leader's list must win.
+        StatementBase localStmt = UtFrameUtils.parseStmtWithNewParser("select v1 from testTable1", ctx);
+
+        Assertions.assertEquals(leaderRelations, processor.queriedRelationsForAudit(executor, localStmt));
+    }
+
+    // An explicitly-provided empty list from the Leader ("resolved no relations", e.g. a CTE-only
+    // query) must be preferred, not mistaken for "field missing" and overridden by local collection.
+    // Regressing the null-check to an isEmpty-check would silently re-log the CTE alias, so guard it.
+    @Test
+    public void testQueriedRelationsPrefersEmptyLeaderResultWhenForwarded() throws Exception {
+        ConnectProcessor processor = new ConnectProcessor(new ConnectContext());
+
+        List<String> leaderRelations = new ArrayList<>();
+        TMasterOpResult leaderResult = new TMasterOpResult();
+        leaderResult.setQueried_relations(leaderRelations);
+        // The empty list is still marked present on the wire.
+        Assertions.assertTrue(leaderResult.isSetQueried_relations());
+
+        LeaderOpExecutor leaderOpExecutor = Mockito.mock(LeaderOpExecutor.class);
+        Mockito.when(leaderOpExecutor.getResult()).thenReturn(leaderResult);
+
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        Mockito.when(executor.getIsForwardToLeaderOrInit(false)).thenReturn(true);
+        Mockito.when(executor.getLeaderOpExecutor()).thenReturn(leaderOpExecutor);
+
+        // Local collection is non-empty here, so an empty result can only mean the Leader's empty
+        // list was preferred over a local fallback.
+        StatementBase localStmt = UtFrameUtils.parseStmtWithNewParser("select v1 from testTable1", ctx);
+        Assertions.assertFalse(
+                AnalyzerUtils.collectAllTableAndViewRelationNamesForAudit(localStmt).isEmpty());
+
+        Assertions.assertEquals(leaderRelations, processor.queriedRelationsForAudit(executor, localStmt));
+    }
+
+    // Statements that run locally (not forwarded) have an analyzed parse tree, so the follower
+    // falls back to its own accurate collection.
+    @Test
+    public void testQueriedRelationsFallsBackToLocalWhenNotForwarded() throws Exception {
+        ConnectProcessor processor = new ConnectProcessor(new ConnectContext());
+
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        Mockito.when(executor.getIsForwardToLeaderOrInit(false)).thenReturn(false);
+
+        StatementBase localStmt = UtFrameUtils.parseStmtWithNewParser("select v1 from testTable1", ctx);
+
+        Assertions.assertEquals(Arrays.asList(qualifiedRelationName("testDb1", "testTable1")),
+                processor.queriedRelationsForAudit(executor, localStmt));
+    }
+
+    // A forwarded statement that resolves to no real relations (e.g. a CTE-only query) must still
+    // mark queried_relations as set. Otherwise the follower cannot tell "leader found none" from
+    // "leader too old to send the field" and falls back to its unanalyzed parse tree, which still
+    // holds the CTE alias -- re-introducing exactly the inaccuracy this fix removes.
+    @Test
+    public void testProxyExecuteSetsEmptyQueriedRelationsForCteOnlyStatement() throws Exception {
+        StatementBase analyzedCteOnly =
+                UtFrameUtils.parseStmtWithNewParser("with t as (select 1) select * from t", ctx);
+        Assertions.assertTrue(
+                AnalyzerUtils.collectAllTableAndViewRelationNamesForAudit(analyzedCteOnly).isEmpty());
+
+        TMasterOpRequest request = new TMasterOpRequest();
+        request.setCatalog("default");
+        request.setDb("testDb1");
+        request.setUser("root");
+        request.setSql("with t as (select 1) select * from t");
+        request.setIsInternalStmt(true);
+        request.setCurrent_user_ident(new TUserIdentity().setUsername("root").setHost("127.0.0.1"));
+        request.setQueryId(UUIDUtil.genTUniqueId());
+        request.setSession_id(UUID.randomUUID().toString());
+        request.setIsLastStmt(true);
+
+        ConnectContext context = UtFrameUtils.initCtxForNewPrivilege(UserIdentity.ROOT);
+        context.setCurrentCatalog("default");
+        context.setDatabase("testDb1");
+        context.setQualifiedUser("root");
+        context.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
+        context.setCurrentUserIdentity(UserIdentity.ROOT);
+        context.setCurrentRoleIds(UserIdentity.ROOT);
+        context.setSessionId(UUID.randomUUID());
+        context.setThreadLocalInfo();
+
+        ConnectProcessor processor = new ConnectProcessor(context);
+        try (MockedConstruction<StmtExecutor> ignored = Mockito.mockConstruction(StmtExecutor.class,
+                (mock, mockCtx) -> {
+                    Mockito.doNothing().when(mock).execute();
+                    Mockito.when(mock.getQueryStatisticsForAuditLog()).thenReturn(null);
+                    Mockito.when(mock.getParsedStmt()).thenReturn(analyzedCteOnly);
+                })) {
+            TMasterOpResult result = processor.proxyExecute(request, null);
+            Assertions.assertTrue(result.isSetQueried_relations());
+            Assertions.assertTrue(result.getQueried_relations().isEmpty());
+        }
+    }
+
+    // queried_relations must be populated even when execute() throws after analysis. Otherwise the
+    // follower sees "field missing" on an error, falls back to its unanalyzed parse tree, and a
+    // failed forwarded statement gets an inaccurate audit log. The collection runs in a finally
+    // around execute(), so an already-analyzed statement still ships its resolved relations.
+    @Test
+    public void testProxyExecuteSetsQueriedRelationsWhenExecuteFails() throws Exception {
+        StatementBase analyzed = UtFrameUtils.parseStmtWithNewParser("select v1 from testTable1", ctx);
+
+        TMasterOpRequest request = new TMasterOpRequest();
+        request.setCatalog("default");
+        request.setDb("testDb1");
+        request.setUser("root");
+        request.setSql("select v1 from testTable1");
+        request.setIsInternalStmt(true);
+        request.setCurrent_user_ident(new TUserIdentity().setUsername("root").setHost("127.0.0.1"));
+        request.setQueryId(UUIDUtil.genTUniqueId());
+        request.setSession_id(UUID.randomUUID().toString());
+        request.setIsLastStmt(true);
+
+        ConnectContext context = UtFrameUtils.initCtxForNewPrivilege(UserIdentity.ROOT);
+        context.setCurrentCatalog("default");
+        context.setDatabase("testDb1");
+        context.setQualifiedUser("root");
+        context.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
+        context.setCurrentUserIdentity(UserIdentity.ROOT);
+        context.setCurrentRoleIds(UserIdentity.ROOT);
+        context.setSessionId(UUID.randomUUID());
+        context.setThreadLocalInfo();
+
+        ConnectProcessor processor = new ConnectProcessor(context);
+        try (MockedConstruction<StmtExecutor> ignored = Mockito.mockConstruction(StmtExecutor.class,
+                (mock, mockCtx) -> {
+                    Mockito.doThrow(new RuntimeException("execution failed")).when(mock).execute();
+                    Mockito.when(mock.getQueryStatisticsForAuditLog()).thenReturn(null);
+                    Mockito.when(mock.getParsedStmt()).thenReturn(analyzed);
+                })) {
+            TMasterOpResult result = processor.proxyExecute(request, null);
+            Assertions.assertTrue(result.isSetQueried_relations());
+            Assertions.assertEquals(Arrays.asList(qualifiedRelationName("testDb1", "testTable1")),
+                    result.getQueried_relations());
+        }
+    }
+
+    // queried_relations is populated in the shared proxyExecute(), so every forward path is covered,
+    // including Arrow Flight SQL: ArrowFlightSqlConnectProcessor overrides doProxyExecute() but must
+    // inherit proxyExecute(). If it ever overrides proxyExecute(), forwarded Arrow queries would
+    // bypass the population and regress to logging CTE aliases / unqualified names -- guard that here.
+    @Test
+    public void testArrowFlightSqlInheritsProxyExecute() throws Exception {
+        Method proxyExecute = ArrowFlightSqlConnectProcessor.class.getMethod(
+                "proxyExecute", TMasterOpRequest.class, Frontend.class);
+        Assertions.assertEquals(ConnectProcessor.class, proxyExecute.getDeclaringClass(),
+                "ArrowFlightSqlConnectProcessor must inherit proxyExecute() so forwarded queries "
+                        + "populate queried_relations");
+    }
+
+    @Test
+    public void testAuditBeforeAndAfterOnceForMultiStatement() throws Exception {
+        boolean oldAuditStmtBeforeExecute = Config.audit_stmt_before_execute;
+        Config.audit_stmt_before_execute = true;
+        try {
+            MysqlSerializer serializer = MysqlSerializer.newInstance();
+            serializer.writeInt1(3);
+            serializer.writeEofString("select 1; select 2;");
+            ConnectContext ctx = initMockContext(mockChannel(serializer.toByteBuffer()), GlobalStateMgr.getCurrentState());
+            List<String> auditRecords = new ArrayList<>();
+            ConnectProcessor processor = new ConnectProcessor(ctx) {
+                @Override
+                public void auditBeforeExec(String origStmt, StatementBase parsedStmt) {
+                    auditRecords.add("BEFORE:" + origStmt);
+                }
+
+                @Override
+                public void auditAfterExec(String origStmt, StatementBase parsedStmt, PQueryStatistics statistics,
+                                           String digestFromLeader) {
+                    auditRecords.add("AFTER:" + ctx.getState().toString() + ":" + origStmt);
+                }
+            };
+
+            new MockUp<StmtExecutor>() {
+                @Mock
+                public void execute() {
+                }
+
+                @Mock
+                public PQueryStatistics getQueryStatisticsForAuditLog() {
+                    return null;
+                }
+            };
+
+            processor.processOnce();
+            Assertions.assertEquals(2, auditRecords.size());
+            Assertions.assertEquals("BEFORE:select 1; select 2;", auditRecords.get(0));
+            Assertions.assertEquals("AFTER:OK:select 1; select 2;", auditRecords.get(1));
+        } finally {
+            Config.audit_stmt_before_execute = oldAuditStmtBeforeExecute;
+        }
+    }
+
     @Test
     public void testQueryFail() throws Exception {
         ConnectContext ctx = initMockContext(mockChannel(queryPacket), GlobalStateMgr.getCurrentState());
@@ -671,7 +893,7 @@ public class ConnectProcessorTest extends DDLTestBase {
             }
         };
 
-        TMasterOpResult result = processor.proxyExecute(request);
+        TMasterOpResult result = processor.proxyExecute(request, null);
         Assertions.assertNotNull(result);
     }
 
@@ -699,7 +921,7 @@ public class ConnectProcessorTest extends DDLTestBase {
             }
         };
 
-        TMasterOpResult result = processor.proxyExecute(request);
+        TMasterOpResult result = processor.proxyExecute(request, null);
         Assertions.assertNotNull(result);
         Assertions.assertTrue(context.getState().isError());
     }
@@ -712,91 +934,128 @@ public class ConnectProcessorTest extends DDLTestBase {
         // Create a prepared statement packet for COM_STMT_EXECUTE
         ByteBuffer executePacket = createExecutePacket(1, new ArrayList<>());
         ConnectContext ctx = initMockContext(mockChannel(executePacket), GlobalStateMgr.getCurrentState());
-        
+
         // Create a prepared statement context with a query statement
         PrepareStmt prepareStmt = createMockPrepareStmt("SELECT 1 + 2");
         PrepareStmtContext prepareCtx = new PrepareStmtContext(prepareStmt, ctx, null);
         ctx.putPreparedStmt("1", prepareCtx);
-        
+
         ConnectProcessor processor = new ConnectProcessor(ctx);
-        
+
         // Track method calls
         AtomicReference<Boolean> tracersRegistered = new AtomicReference<>(false);
         AtomicReference<Boolean> tracersInitialized = new AtomicReference<>(false);
-        
+
         // Mock Tracers
         new MockUp<Tracers>() {
             @Mock
             public void register(ConnectContext context) {
                 tracersRegistered.set(true);
             }
-            
+
             @Mock
             public void init(ConnectContext context, Tracers.Mode traceMode, String traceModule) {
                 tracersInitialized.set(true);
             }
         };
-        
+
         // Mock StmtExecutor
         new MockUp<StmtExecutor>() {
             @Mock
             public void execute() throws Exception {
                 // Do nothing for test
             }
-            
+
             @Mock
             public PQueryStatistics getQueryStatisticsForAuditLog() {
                 return statistics;
             }
-            
+
             @Mock
             public StatementBase getParsedStmt() {
                 return prepareStmt;
             }
         };
-        
+
         processor.processOnce();
-        
+
         // Verify that tracers are properly initialized for query statements
         Assertions.assertTrue(tracersRegistered.get(), "Tracers should be registered for query statements");
         Assertions.assertTrue(tracersInitialized.get(), "Tracers should be initialized for query statements");
         Assertions.assertEquals(MysqlCommand.COM_STMT_EXECUTE, myContext.getCommand());
         Assertions.assertEquals("SELECT 1 + 2 AS `1 + 2`", processor.executor.getOriginStmtInString());
     }
-    
+
+    @Test
+    public void testQueryAuditRelations() throws Exception {
+        auditBuilder.reset();
+        starRocksAssert.withView("create or replace view relation_view_cp as select v1 from testTable1");
+
+        MysqlSerializer serializer = MysqlSerializer.newInstance();
+        serializer.writeInt1(3);
+        serializer.writeEofString("select rv.v1 from relation_view_cp rv "
+                + "join (select v1 from testTable1) sq on rv.v1 = sq.v1 "
+                + "join relation_view_cp rv2 on rv2.v1 = sq.v1");
+        ConnectContext ctx = initMockContext(mockChannel(serializer.toByteBuffer()), GlobalStateMgr.getCurrentState());
+        ctx.setCurrentUserIdentity(UserIdentity.ROOT);
+        ctx.setCurrentRoleIds(Sets.newHashSet(PrivilegeBuiltinConstants.ROOT_ROLE_ID));
+        ctx.setQualifiedUser(UserIdentity.ROOT.getUser());
+        myContext.setCurrentCatalog(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME);
+        myContext.setDatabase("testDb1");
+
+        ConnectProcessor processor = new ConnectProcessor(ctx);
+        new MockUp<StmtExecutor>() {
+            @Mock
+            public PQueryStatistics getQueryStatisticsForAuditLog() {
+                return statistics;
+            }
+        };
+
+        processor.processOnce();
+        AuditEvent auditEvent = ctx.getAuditEventBuilder().build();
+        Assertions.assertEquals(Arrays.asList(
+                qualifiedRelationName("testDb1", "relation_view_cp"),
+                qualifiedRelationName("testDb1", "testTable1")),
+                auditEvent.queriedRelations);
+    }
+
+    private String qualifiedRelationName(String dbName, String tableName) {
+        return String.format("%s.%s.%s", InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME, dbName, tableName);
+    }
+
     /**
      * Helper method to create a COM_STMT_EXECUTE packet
      */
     private ByteBuffer createExecutePacket(int stmtId, List<Object> params) {
         MysqlSerializer serializer = MysqlSerializer.newInstance();
-        
+
         // Command type COM_STMT_EXECUTE (0x17 = 23)
         serializer.writeInt1(23);
-        
+
         // Statement ID
         serializer.writeInt4(stmtId);
-        
+
         // Flags (0 = CURSOR_TYPE_NO_CURSOR)
         serializer.writeInt1(0);
-        
+
         // Iteration count (always 1)
         serializer.writeInt4(1);
-        
+
         // NULL bitmap (empty for no parameters)
         int nullBitmapLength = (params.size() + 7) / 8;
         if (nullBitmapLength > 0) {
             byte[] nullBitmap = new byte[nullBitmapLength];
             serializer.writeBytes(nullBitmap);
         }
-        
+
         // new_params_bind_flag (0 = types not included)
         if (params.size() > 0) {
             serializer.writeInt1(0);
         }
-        
+
         return serializer.toByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
     }
-    
+
     /**
      * Helper method to create a mock PrepareStmt
      */

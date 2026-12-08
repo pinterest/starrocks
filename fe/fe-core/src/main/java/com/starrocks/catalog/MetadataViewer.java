@@ -34,9 +34,14 @@
 
 package com.starrocks.catalog;
 
+import com.google.common.base.Enums;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.analysis.BinaryPredicate;
 import com.starrocks.analysis.BinaryType;
+import com.starrocks.analysis.Expr;
+import com.starrocks.analysis.SlotRef;
+import com.starrocks.analysis.StringLiteral;
 import com.starrocks.catalog.MaterializedIndex.IndexExtState;
 import com.starrocks.catalog.Replica.ReplicaStatus;
 import com.starrocks.catalog.Table.TableType;
@@ -62,8 +67,23 @@ import java.util.Map;
 public class MetadataViewer {
 
     public static List<List<String>> getTabletStatus(AdminShowReplicaStatusStmt stmt) throws DdlException {
-        return getTabletStatus(stmt.getDbName(), stmt.getTblName(), stmt.getPartitions(),
-                stmt.getStatusFilter(), stmt.getOp());
+        ReplicaStatus statusFilter = null;
+        BinaryType op = null; // Default to null instead of stmt.getOp()
+        Expr where = stmt.getWhere();
+
+        // Analyze where clause to extract statusFilter and op directly in this method
+        if (where instanceof BinaryPredicate binaryPredicate) {
+            op = binaryPredicate.getOp();
+            Expr leftChild = binaryPredicate.getChild(0);
+            Expr rightChild = binaryPredicate.getChild(1);
+            String leftKey = ((SlotRef) leftChild).getColumnName();
+            if (rightChild instanceof StringLiteral && leftKey.equalsIgnoreCase("status")) {
+                statusFilter = Enums.getIfPresent(ReplicaStatus.class,
+                        ((StringLiteral) rightChild).getStringValue().toUpperCase()).orNull();
+            }
+        }
+
+        return getTabletStatus(stmt.getDbName(), stmt.getTblName(), stmt.getPartitions(), statusFilter, op);
     }
 
     private static List<List<String>> getTabletStatus(String dbName, String tblName, List<String> partitions,
@@ -145,17 +165,19 @@ public class MetadataViewer {
                             // get missing replicas
                             for (int i = 0; i < count; ++i) {
                                 List<String> row = Lists.newArrayList();
-                                row.add(String.valueOf(tabletId));
-                                row.add("-1");
-                                row.add("-1");
-                                row.add("-1");
-                                row.add("-1");
-                                row.add("-1");
-                                row.add("-1");
-                                row.add("-1");
-                                row.add(FeConstants.NULL_STRING);
-                                row.add(FeConstants.NULL_STRING);
-                                row.add(ReplicaStatus.MISSING.name());
+                                row.add(String.valueOf(tabletId));     // TabletId
+                                row.add("-1");                         // ReplicaId
+                                row.add("-1");                         // BackendId
+                                row.add("-1");                         // Version
+                                row.add("-1");                         // LastFailedVersion
+                                row.add("-1");                         // LastSuccessVersion
+                                row.add("-1");                         // CommittedVersion
+                                row.add("-1");                         // SchemaHash
+                                row.add(FeConstants.NULL_STRING);      // VersionNum
+                                row.add(FeConstants.NULL_STRING);      // IsBad
+                                row.add(FeConstants.NULL_STRING);      // IsSetBadForce
+                                row.add(FeConstants.NULL_STRING);      // State
+                                row.add(ReplicaStatus.MISSING.name()); // Status
                                 result.add(row);
                             }
                         }

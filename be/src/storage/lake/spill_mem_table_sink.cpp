@@ -18,12 +18,14 @@
 #include "exec/spill/serde.h"
 #include "exec/spill/spiller.h"
 #include "exec/spill/spiller_factory.h"
+#include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "storage/aggregate_iterator.h"
 #include "storage/chunk_helper.h"
 #include "storage/lake/load_spill_block_manager.h"
 #include "storage/lake/tablet_writer.h"
 #include "storage/merge_iterator.h"
+#include "util/starrocks_metrics.h"
 
 namespace starrocks::lake {
 
@@ -78,6 +80,15 @@ Status LoadSpillOutputDataStream::_freeze_current_block() {
         return Status::OK();
     }
     RETURN_IF_ERROR(_block->flush());
+    if (_block->is_remote()) {
+        // Update remote block write metric
+        StarRocksMetrics::instance()->load_spill_remote_blocks_write_total.increment(1);
+        StarRocksMetrics::instance()->load_spill_remote_bytes_write_total.increment(_block->size());
+    } else {
+        // Update local block write metric
+        StarRocksMetrics::instance()->load_spill_local_blocks_write_total.increment(1);
+        StarRocksMetrics::instance()->load_spill_local_bytes_write_total.increment(_block->size());
+    }
     RETURN_IF_ERROR(_block_manager->release_block(_block));
     // Save this block into block container.
     _block_manager->block_container()->append_block(_block);
@@ -119,6 +130,7 @@ Status SpillMemTableSink::_prepare(const ChunkPtr& chunk_ptr) {
         // 1. alloc & prepare spiller
         spill::SpilledOptions options;
         options.encode_level = 7;
+        options.wg = ExecEnv::GetInstance()->workgroup_manager()->get_default_workgroup();
         _spiller = _spiller_factory->create(options);
         RETURN_IF_ERROR(_spiller->prepare(_runtime_state.get()));
         DCHECK(_profile != nullptr) << "SpillMemTableSink profile is null";
@@ -205,6 +217,20 @@ public:
             if (!_reader) {
                 _reader = _blocks[_block_idx]->get_reader(_options);
                 RETURN_IF_UNLIKELY(!_reader, Status::InternalError("Failed to get reader"));
+                // Update block count metric
+                auto& metrics = _serde.parent()->metrics();
+                COUNTER_UPDATE(metrics.block_count, 1);
+                if (_blocks[_block_idx]->is_remote()) {
+                    COUNTER_UPDATE(metrics.remote_block_count, 1);
+                    StarRocksMetrics::instance()->load_spill_remote_blocks_read_total.increment(1);
+                    StarRocksMetrics::instance()->load_spill_remote_bytes_read_total.increment(
+                            _blocks[_block_idx]->size());
+                } else {
+                    COUNTER_UPDATE(metrics.local_block_count, 1);
+                    StarRocksMetrics::instance()->load_spill_local_blocks_read_total.increment(1);
+                    StarRocksMetrics::instance()->load_spill_local_bytes_read_total.increment(
+                            _blocks[_block_idx]->size());
+                }
             }
             auto st = _serde.deserialize(_ctx, _reader.get());
             if (st.ok()) {
@@ -237,6 +263,7 @@ Status SpillMemTableSink::merge_blocks_to_segments() {
     auto& groups = _block_manager->block_container()->block_groups();
     RETURN_IF(groups.empty(), Status::OK());
 
+    SCOPED_TIMER(ADD_TIMER(_profile, "SpillMergeTime"));
     MonotonicStopWatch timer;
     timer.start();
     // merge process needs to control _writer's flush behavior manually
@@ -266,6 +293,7 @@ Status SpillMemTableSink::merge_blocks_to_segments() {
             if (st.is_end_of_file()) {
                 break;
             } else if (st.ok()) {
+                SCOPED_TIMER(_spiller->metrics().write_io_timer);
                 ChunkHelper::padding_char_columns(char_field_indexes, *_schema, _writer->tablet_schema(), chunk);
                 total_rows += chunk->num_rows();
                 total_chunk++;
@@ -275,8 +303,10 @@ Status SpillMemTableSink::merge_blocks_to_segments() {
             }
         }
         merge_itr->close();
+        SCOPED_TIMER(_spiller->metrics().write_io_timer);
         return _writer->flush();
     };
+
     for (size_t i = 0; i < groups.size(); ++i) {
         auto& group = groups[i];
         // We need to stop merging if:
@@ -309,7 +339,6 @@ Status SpillMemTableSink::merge_blocks_to_segments() {
     ADD_COUNTER(_profile, "SpillMergeInputGroups", TUnit::UNIT)->update(groups.size());
     ADD_COUNTER(_profile, "SpillMergeInputBytes", TUnit::BYTES)->update(total_block_bytes);
     ADD_COUNTER(_profile, "SpillMergeCount", TUnit::UNIT)->update(total_merges);
-    ADD_COUNTER(_profile, "SpillMergeDurationNs", TUnit::TIME_NS)->update(duration_ms * 1000000);
     return Status::OK();
 }
 

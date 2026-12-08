@@ -89,6 +89,22 @@ public class SelectConstTest extends PlanTestBase {
     }
 
     @Test
+    public void testMultipleInformationFunctions() throws Exception {
+        // Before the fix, different InformationFunction instances were considered equal
+        // due to missing equalsWithoutChild()/hashCode() overrides, causing them to be
+        // deduplicated into the same output slot.
+        assertPlanContains("select current_user, current_group",
+                "<slot 2> : '\\'root\\'@\\'%\\''",
+                "<slot 3> : 'NONE'");
+        assertPlanContains("select current_user, current_role",
+                "<slot 2> : '\\'root\\'@\\'%\\''",
+                "<slot 3> : 'root'");
+        assertPlanContains("select database(), catalog()",
+                "<slot 2> : 'test'",
+                "<slot 3> : 'default_catalog'");
+    }
+
+    @Test
     public void testFromUnixtime() throws Exception {
         assertPlanContains("select from_unixtime(10)", "'1970-01-01 08:00:10'");
         assertPlanContains("select from_unixtime(1024)", "'1970-01-01 08:17:04'");
@@ -113,6 +129,7 @@ public class SelectConstTest extends PlanTestBase {
 
     @Test
     public void testSubquery() throws Exception {
+        connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(false);
         assertPlanContains("select * from t0 where v3 in (select 2)", "LEFT SEMI JOIN", "<slot 7> : 2");
         assertPlanContains("select * from t0 where v3 not in (select 2)", "NULL AWARE LEFT ANTI JOIN",
                 "<slot 7> : 2");
@@ -125,34 +142,17 @@ public class SelectConstTest extends PlanTestBase {
         assertPlanContains("select * from t0 where not exists (select 9)", ":UNION\n" +
                 "     constant exprs: \n" +
                 "         NULL");
-        assertPlanContains("select * from t0 where v3 = (select 6)", "  5:Project\n" +
-                "  |  <slot 7> : CAST(5: expr AS BIGINT)", "equal join conjunct: 3: v3 = 7: cast");
-        assertPlanContains("select case when (select max(v4) from t1) > 1 then 2 else 3 end", "  7:Project\n" +
-                "  |  <slot 7> : if(5: max > 1, 2, 3)\n" +
-                "  |  \n" +
-                "  6:NESTLOOP JOIN\n" +
-                "  |  join op: CROSS JOIN\n" +
-                "  |  colocate: false, reason: \n" +
-                "  |  \n" +
-                "  |----5:EXCHANGE\n" +
-                "  |    \n" +
-                "  0:UNION\n" +
-                "     constant exprs: \n" +
-                "         NULL");
-        assertPlanContains("select 1, 2, case when (select max(v4) from t1) > 1 then 4 else 5 end", "  7:Project\n" +
-                "  |  <slot 2> : 1\n" +
-                "  |  <slot 3> : 2\n" +
-                "  |  <slot 9> : if(7: max > 1, 4, 5)\n" +
-                "  |  \n" +
-                "  6:NESTLOOP JOIN\n" +
-                "  |  join op: CROSS JOIN\n" +
-                "  |  colocate: false, reason: \n" +
-                "  |  \n" +
-                "  |----5:EXCHANGE\n" +
-                "  |    \n" +
-                "  0:UNION\n" +
-                "     constant exprs: \n" +
-                "         NULL");
+        assertPlanContains("select * from t0 where v3 = (select 6)", "PREDICATES: 3: v3 = 6, 3: v3 IS NOT NULL");
+        assertPlanContains("select case when (select max(v4) from t1) > 1 then 2 else 3 end", "2:Project\n"
+                + "  |  <slot 7> : if(5: max > 1, 2, 3)\n"
+                + "  |  \n"
+                + "  1:AGGREGATE (update finalize)");
+        assertPlanContains("select 1, 2, case when (select max(v4) from t1) > 1 then 4 else 5 end", "2:Project\n"
+                + "  |  <slot 2> : 1\n"
+                + "  |  <slot 3> : 2\n"
+                + "  |  <slot 9> : if(7: max > 1, 4, 5)\n"
+                + "  |  \n"
+                + "  1:AGGREGATE (update finalize)");
     }
 
     @Test
@@ -216,6 +216,28 @@ public class SelectConstTest extends PlanTestBase {
                 "78883632:00:00");
         assertFeExecuteResult("select timediff('1000-01-01 01:01:01.000001', '9999-01-02 01:01:01.123456')",
                 "-78883632:00:01");
+    }
+
+    @Test
+    public void testRegexpReplaceExecuteInFe() throws Exception {
+        String[][] cases = new String[][] {
+                {"select regexp_replace('a b c', ' ', '-')", "a-b-c", "<slot 2> : 'a-b-c'"},
+                {"select regexp_replace('a sdfwe b c', '( )', '<\\\\1>')", "a< >sdfwe< >b< >c",
+                        "<slot 2> : 'a< >sdfwe< >b< >c'"},
+                {"select regexp_replace('a b c', '(b)', '<\\\\1>')", "a <b> c", "<slot 2> : 'a <b> c'"},
+                {"select regexp_replace('xxxx', 'xx', '-')", "--", "<slot 2> : '--'"},
+                {"select regexp_replace('xxxx', 'xxx', '-')", "-x", "<slot 2> : '-x'"},
+                {"select regexp_replace('abcd', 'bc', 'xx')", "axxd", "<slot 2> : 'axxd'"},
+                {"select regexp_replace('abc中文def', '[\\\\p{Han}]+', 'xx')", "abcxxdef",
+                        "<slot 2> : 'abcxxdef'"},
+                {"select regexp_replace('ab\\ncd', 'a.*d', 'xx')", "xx", "<slot 2> : 'xx'"}
+        };
+
+        for (String[] tc : cases) {
+            String sql = tc[0];
+            assertPlanContains(sql, tc[2]);
+            assertFeExecuteResult(sql, tc[1]);
+        }
     }
 
     @Test

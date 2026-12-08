@@ -82,6 +82,11 @@ public class DictMappingOperator extends ScalarOperator {
     }
 
     @Override
+    public boolean isVariable() {
+        return true;
+    }
+
+    @Override
     public String toString() {
         String stringOperator = stringProvideOperator == null ? "" : ", " + stringProvideOperator;
         return "DictMapping(" + dictColumn + ", " + originScalaOperator + stringOperator + ")";
@@ -102,7 +107,8 @@ public class DictMappingOperator extends ScalarOperator {
         }
 
         DictMappingOperator that = (DictMappingOperator) o;
-        return Objects.equals(dictColumn, that.dictColumn) &&
+        return Objects.equals(getType(), that.getType()) &&
+                Objects.equals(dictColumn, that.dictColumn) &&
                 Objects.equals(originScalaOperator, that.originScalaOperator) &&
                 Objects.equals(stringProvideOperator, that.stringProvideOperator);
     }

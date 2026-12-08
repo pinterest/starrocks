@@ -70,7 +70,7 @@ public class ComplexTypePrunePlanTest extends PlanTestBase {
                 "  2:EXCHANGE");
         sql = "select c2 from test1 union all select c2_0 from test1";
         plan = getFragmentPlan(sql);
-        assertContains(plan, "CAST(3: c2 AS struct<a int(11), b varchar(10)>)");
+        assertContains(plan, "CAST(3: c2 AS struct<a int(11), b varchar>)");
 
         sql = "select index_struct[1].`index` from index_struct_nest";
         plan = getFragmentPlan(sql);
@@ -314,6 +314,31 @@ public class ComplexTypePrunePlanTest extends PlanTestBase {
     }
 
     @Test
+    public void testUnnestResultTypeNarrowedConsistently() throws Exception {
+        FeConstants.runningUnitTest = true;
+        // When only one subfield of the unnest output struct is used, both the unnest INPUT array
+        // element AND the unnest OUTPUT (returnTypes) must be narrowed to the same width. Previously
+        // the input was narrowed while the output kept full width, so the emitted struct width
+        // differed from its input element -> StructColumn::append field-count mismatch in the BE.
+        String sql = "select c2_struct.c2_sub1 from array_struct_nest, unnest(c2) as t(c2_struct);";
+        // input array element narrowed ...
+        assertVerbosePlanContains(sql, "[ARRAY<struct<c2_sub1 int(11)>>]");
+        // ... and the unnest result type narrowed in sync (this is the fix).
+        assertVerbosePlanContains(sql, "returnTypes: [struct<c2_sub1 int(11)>]");
+
+        // Nested case: unnest over an array nested inside a struct.
+        sql = "select c3_struct.c3_sub1_sub1 from array_struct_nest, unnest(c3.c3_sub1) as t(c3_struct);";
+        assertVerbosePlanContains(sql, "[struct<c3_sub1 array<struct<c3_sub1_sub1 int(11)>>>]");
+        assertVerbosePlanContains(sql, "returnTypes: [struct<c3_sub1_sub1 int(11)>]");
+
+        // All subfields used: nothing to prune, output keeps full width (still consistent).
+        sql = "select c2_struct.c2_sub1, c2_struct.c2_sub2 from array_struct_nest, unnest(c2) as t(c2_struct);";
+        assertVerbosePlanContains(sql, "[ARRAY<struct<c2_sub1 int(11), c2_sub2 int(11)>>]");
+        assertVerbosePlanContains(sql, "returnTypes: [struct<c2_sub1 int(11), c2_sub2 int(11)>]");
+        FeConstants.runningUnitTest = false;
+    }
+
+    @Test
     public void testSubfieldNoCopy() throws Exception {
         String sql = "select c3.c.a, c3.c.b, c3.a, c3.b, c3.d, c2.a, c1.a, c1.b[1].a from test";
         assertVerbosePlanContains(sql, "c3.c.a[false]", "c3.c.b[false]", "c3.a[false]", "c3.b[false]",
@@ -349,5 +374,23 @@ public class ComplexTypePrunePlanTest extends PlanTestBase {
         sql = "select count(distinct map{'a': 1})";
         plan = getFragmentPlan(sql);
         assertContains(plan, "output: any_value(CAST(map{'a':1} IS NOT NULL AS BIGINT))");
+    }
+    @Test
+    public void testUnnestDerivedInputOutputWidthRegression() throws Exception {
+        // Regression guard: for a derived UNNEST input c3.c3_sub1 (a synthesized ColumnRef, not a
+        // scan ref) only c3_sub1_sub1 is used, so the scan is pruned to struct<c3_sub1_sub1>. The
+        // UNNEST output type must EQUAL that pruned input element, not stay full struct<c3_sub1_sub1,
+        // c3_sub1_sub2>. Before this fix canSafelyPruneUnnestOutput() treated every non-scan input as
+        // unsafe and left the output wider than its input element, mismatching shuffle decode /
+        // StructColumn::append on non-OLAP scans.
+        FeConstants.runningUnitTest = true;
+        String sql = "select c3_struct.c3_sub1_sub1 from array_struct_nest, unnest(c3.c3_sub1) as t(c3_struct);";
+        String plan = getVerboseExplain(sql);
+        // scan side is pruned to a single-field element:
+        assertContains(plan, "[struct<c3_sub1 array<struct<c3_sub1_sub1 int(11)>>>]");
+        // therefore the UNNEST output MUST also be the single-field element - not the full 2-field struct:
+        assertContains(plan, "returnTypes: [struct<c3_sub1_sub1 int(11)>]");
+        assertNotContains(plan, "returnTypes: [struct<c3_sub1_sub1 int(11), c3_sub1_sub2 int(11)>]");
+        FeConstants.runningUnitTest = false;
     }
 }

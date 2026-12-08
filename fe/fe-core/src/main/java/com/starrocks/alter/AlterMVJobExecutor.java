@@ -209,11 +209,13 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
             properties.remove(PropertyAnalyzer.PROPERTY_TRANSPARENT_MV_REWRITE_MODE);
         }
 
+        boolean isChanged = false;
         // warehouse
         if (properties.containsKey(PropertyAnalyzer.PROPERTIES_WAREHOUSE)) {
             String warehouseName = properties.remove(PropertyAnalyzer.PROPERTIES_WAREHOUSE);
             Warehouse warehouse = GlobalStateMgr.getCurrentState().getWarehouseMgr().getWarehouse(warehouseName);
             materializedView.setWarehouseId(warehouse.getId());
+            isChanged = true;
         }
 
         // labels.location
@@ -221,9 +223,9 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
             if (!materializedView.isCloudNativeMaterializedView()) {
                 PropertyAnalyzer.analyzeLocation(materializedView, properties);
             }
+            isChanged = true;
         }
 
-        boolean isChanged = false;
         // bloom_filter_columns
         if (propClone.containsKey(PropertyAnalyzer.PROPERTIES_BF_COLUMNS)) {
             List<Column> baseSchema = materializedView.getColumns();
@@ -538,7 +540,7 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
                 // for manual refresh type, do not refresh
                 if (materializedView.getRefreshScheme().getType() != MaterializedView.RefreshType.MANUAL) {
                     GlobalStateMgr.getCurrentState().getLocalMetastore()
-                            .refreshMaterializedView(dbName, materializedView.getName(), true, null,
+                            .refreshMaterializedView(dbName, materializedView.getName(), false, null,
                                     Constants.TaskRunPriority.NORMAL.value(), true, false);
                 }
             } else if (AlterMaterializedViewStatusClause.INACTIVE.equalsIgnoreCase(status)) {
@@ -567,7 +569,6 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
                 TaskBuilder.getMvTaskName(materializedView.getId()));
         if (currentTask != null) {
             currentTask.setDefinition(materializedView.getTaskDefinition());
-            currentTask.setPostRun(TaskBuilder.getAnalyzeMVStmt(materializedView.getName()));
         }
     }
 

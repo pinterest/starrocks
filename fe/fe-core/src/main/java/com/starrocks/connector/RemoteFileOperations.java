@@ -101,7 +101,7 @@ public class RemoteFileOperations {
             pathKeyToPartition.put(key, partition);
         }
 
-        int cacheMissSize = partitions.size();
+        int cacheMissSize = pathKeyToPartition.size();
         if (enableCatalogLevelCache && params.isUseCache()) {
             cacheMissSize = cacheMissSize - remoteFileIO.getPresentRemoteFiles(
                     Lists.newArrayList(pathKeyToPartition.keySet())).size();
@@ -299,6 +299,16 @@ public class RemoteFileOperations {
 
     public boolean pathExists(Path path) {
         return HiveWriteUtils.pathExists(path, conf);
+    }
+
+    /**
+     * Creates {@code path} as an empty directory (including parents) when it does not exist.
+     * Used when HMS lists a partition but the warehouse path is missing on the filesystem.
+     */
+    public void ensureDirectoryExists(Path path) {
+        if (!pathExists(path)) {
+            createDirectory(path, conf);
+        }
     }
 
     public boolean deleteIfExists(Path path, boolean recursive) {

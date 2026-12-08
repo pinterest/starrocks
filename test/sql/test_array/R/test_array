@@ -320,8 +320,8 @@ select array_generate(3,3);
 -- !result
 select array_generate(3,2,1);
 -- result:
+[]
 -- !result
-
 -- name: test_array_repeat
 select array_repeat(1,5);
 -- result:
@@ -333,6 +333,7 @@ select array_repeat([1,2],3);
 -- !result
 select array_repeat(1,-1);
 -- result:
+[]
 -- !result
 CREATE TABLE IF NOT EXISTS repeat_test (COLA INT, COLB INT) PROPERTIES ("replication_num"="1");
 -- result:
@@ -403,7 +404,7 @@ E: (1064, 'Getting analyzing error from line 1, column 7 to line 1, column 44. D
 -- !result
 
 
--- name: null_or_empty
+-- name: test_null_or_empty
 select null_or_empty([1, 2]);
 -- result:
 0

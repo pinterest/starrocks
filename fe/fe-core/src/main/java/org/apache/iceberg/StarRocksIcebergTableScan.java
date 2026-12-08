@@ -25,6 +25,7 @@ import com.starrocks.connector.iceberg.AsyncIterable;
 import com.starrocks.connector.iceberg.CachingIcebergCatalog.IcebergTableName;
 import com.starrocks.connector.iceberg.IcebergApiConverter;
 import com.starrocks.connector.iceberg.StarRocksIcebergTableScanContext;
+import com.starrocks.connector.iceberg.cost.IcebergMetricsReporter;
 import com.starrocks.connector.metadata.MetadataCollectJob;
 import com.starrocks.connector.metadata.iceberg.IcebergMetadataCollectJob;
 import com.starrocks.qe.ConnectContext;
@@ -85,6 +86,7 @@ public class StarRocksIcebergTableScan
     private final long localPlanningMaxSlotSize;
     private ConnectContext connectContext;
     private final IcebergTableName icebergTableName;
+    private IcebergMetricsReporter metricsReporter;
 
     public static TableScanContext newTableScanContext(Table table) {
         if (table instanceof BaseTable) {
@@ -124,7 +126,18 @@ public class StarRocksIcebergTableScan
 
     @Override
     protected TableScan newRefinedScan(Table newTable, Schema newSchema, TableScanContext newContext) {
-        return new StarRocksIcebergTableScan(newTable, newSchema, newContext, scanContext);
+        StarRocksIcebergTableScan scan = new StarRocksIcebergTableScan(newTable, newSchema, newContext, scanContext);
+        scan.metricsReporter = this.metricsReporter;
+        return scan;
+    }
+
+    @Override
+    public TableScan metricsReporter(MetricsReporter reporter) {
+        if (reporter instanceof IcebergMetricsReporter) {
+            this.metricsReporter = (IcebergMetricsReporter) reporter;
+        }
+        TableScan scan = super.metricsReporter(reporter);
+        return scan;
     }
 
     @Override
@@ -233,8 +246,8 @@ public class StarRocksIcebergTableScan
         Set<DeleteFile> matchingCachedDeleteFiles = Sets.newHashSet();
         if (deleteFileCache != null) {
             for (ManifestFile manifestFile : deleteManifests) {
-                Set<DeleteFile> deleteFiles = deleteFileCache.getIfPresent(manifestFile.path());
-                if (deleteFiles != null && !deleteFiles.isEmpty()) {
+                Set<DeleteFile> deleteFiles = getCompleteCachedFiles(deleteFileCache, manifestFile);
+                if (deleteFiles != null) {
                     scanMetrics().scannedDeleteManifests().increment();
                     int entrySize = deleteFiles.size();
                     if (filter() != null && filter() != Expressions.alwaysTrue()) {
@@ -267,10 +280,12 @@ public class StarRocksIcebergTableScan
         List<Pair<ManifestFile, Set<DataFile>>> dataManifestWithCache = new ArrayList<>();
         List<ManifestFile> dataManifestWithoutCache = new ArrayList<>();
         for (ManifestFile manifestFile : dataManifests) {
-            Set<DataFile> dataFiles = dataFileCache.getIfPresent(manifestFile.path());
-            if (dataFiles != null && !dataFiles.isEmpty()) {
-                dataManifestWithCache.add(new Pair(manifestFile, dataFiles));
+            Set<DataFile> dataFiles = getCompleteCachedFiles(dataFileCache, manifestFile);
+            if (dataFiles != null) {
                 scanMetrics().scannedDataManifests().increment();
+                if (!dataFiles.isEmpty()) {
+                    dataManifestWithCache.add(new Pair(manifestFile, dataFiles));
+                }
             } else {
                 if (!onlyReadCache) {
                     dataFileCache.put(manifestFile.path(), ConcurrentHashMap.newKeySet());
@@ -382,8 +397,8 @@ public class StarRocksIcebergTableScan
         Set<DeleteFile> matchingCachedDeleteFiles = Sets.newHashSet();
         if (deleteFileCache != null) {
             for (ManifestFile manifestFile : deleteManifests) {
-                Set<DeleteFile> deleteFiles = deleteFileCache.getIfPresent(manifestFile.path());
-                if (deleteFiles != null && !deleteFiles.isEmpty()) {
+                Set<DeleteFile> deleteFiles = getCompleteCachedFiles(deleteFileCache, manifestFile);
+                if (deleteFiles != null) {
                     deleteFiles = deleteFiles.stream()
                             .filter(f -> f.content() == fileContent)
                             .collect(Collectors.toSet());
@@ -522,5 +537,49 @@ public class StarRocksIcebergTableScan
 
     private int liveFilesCount(ManifestFile manifest) {
         return manifest.existingFilesCount() + manifest.addedFilesCount();
+    }
+
+    public IcebergTableName getIcebergTableName() {
+        return icebergTableName;
+    }
+
+    public IcebergMetricsReporter getMetricsReporter() {
+        return metricsReporter;
+    }
+
+    static Integer expectedLiveFilesCount(ManifestFile manifest) {
+        Integer existingFilesCount = manifest.existingFilesCount();
+        Integer addedFilesCount = manifest.addedFilesCount();
+        if (existingFilesCount == null || addedFilesCount == null) {
+            return null;
+        }
+        return existingFilesCount + addedFilesCount;
+    }
+
+    static boolean isCompleteCachedFiles(ManifestFile manifest, Set<?> files) {
+        if (files == null) {
+            return false;
+        }
+
+        Integer expectedLiveFilesCount = expectedLiveFilesCount(manifest);
+        if (expectedLiveFilesCount == null) {
+            // Without manifest counts, keep the previous "non-empty means usable" behavior,
+            // but still reject empty placeholders so they don't look like valid cache hits.
+            return !files.isEmpty();
+        }
+
+        return files.size() == expectedLiveFilesCount;
+    }
+
+    static <F> Set<F> getCompleteCachedFiles(Cache<String, Set<F>> cache, ManifestFile manifest) {
+        Set<F> files = cache.getIfPresent(manifest.path());
+        if (isCompleteCachedFiles(manifest, files)) {
+            return files;
+        }
+
+        if (files != null) {
+            cache.invalidate(manifest.path());
+        }
+        return null;
     }
 }

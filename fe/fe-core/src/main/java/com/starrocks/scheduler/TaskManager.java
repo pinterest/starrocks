@@ -117,6 +117,9 @@ public class TaskManager implements MemoryTrackable {
             clearUnfinishedTaskRun();
             registerPeriodicalTask();
             dispatchScheduler.scheduleAtFixedRate(() -> {
+                if (!GlobalStateMgr.getCurrentState().isLeader()) {
+                    return;
+                }
                 if (!taskRunManager.tryTaskRunLock()) {
                     LOG.warn("TaskRun scheduler cannot acquire the lock");
                     return;
@@ -231,9 +234,6 @@ public class TaskManager implements MemoryTrackable {
         if (task.getType() != Constants.TaskType.PERIODICAL) {
             return false;
         }
-        if (task.getState() == Constants.TaskState.PAUSE) {
-            return true;
-        }
         TaskSchedule taskSchedule = task.getSchedule();
         // this will not happen
         if (taskSchedule == null) {
@@ -261,13 +261,15 @@ public class TaskManager implements MemoryTrackable {
             return false;
         }
         try {
-            taskRunScheduler.removePendingTask(task);
-        } catch (Exception ex) {
-            LOG.warn("failed to kill task.", ex);
+            try {
+                taskRunScheduler.removePendingTask(task);
+            } catch (Exception ex) {
+                LOG.warn("failed to kill task.", ex);
+            }
+            taskRunManager.killTaskRun(task.getId(), force, "killed by DROP TASK or manual cancel");
         } finally {
             taskRunManager.taskRunUnlock();
         }
-        taskRunManager.killTaskRun(task.getId(), force);
         return true;
     }
 
@@ -429,16 +431,20 @@ public class TaskManager implements MemoryTrackable {
             currentTask.setState(Constants.TaskState.ACTIVE);
             TaskSchedule schedule = changedTask.getSchedule();
             currentTask.setSchedule(schedule);
-            if (!isReplay) {
-                registerScheduler(currentTask);
-            }
             hasChanged = true;
         }
 
         if (hasChanged) {
-            currentTask.setType(changedTask.getType());
+            // Log first to ensure durability, then apply in-memory changes.
+            // This ensures atomicity: if logging fails, no in-memory changes are made.
             if (!isReplay) {
                 GlobalStateMgr.getCurrentState().getEditLog().logAlterTask(changedTask);
+            }
+            // Apply in-memory change after successful logging
+            currentTask.setType(changedTask.getType());
+            // Register scheduler after type is set to ensure proper scheduling
+            if (changedType == Constants.TaskType.PERIODICAL && !isReplay) {
+                registerScheduler(currentTask);
             }
         }
     }
@@ -513,6 +519,9 @@ public class TaskManager implements MemoryTrackable {
         task.setNextScheduleTime(currentDateTime.plusSeconds(initialDelay).toEpochSecond(ZoneOffset.UTC));
         ExecuteOption option = new ExecuteOption(Constants.TaskRunPriority.LOWEST.value(), true, task.getProperties());
         ScheduledFuture<?> future = periodScheduler.scheduleAtFixedRate(() -> {
+            if (!GlobalStateMgr.getCurrentState().isLeader()) {
+                return;
+            }
             // ensure an execute task will not throw exception
             try {
                 task.setLastScheduleTime(TimeUtils.getEpochSeconds());
@@ -944,6 +953,10 @@ public class TaskManager implements MemoryTrackable {
     }
 
     private void removeTimeoutTaskRuns() {
+        // timeout cleanup is a leader responsibility; followers obtain the FAILED record via replay
+        if (!GlobalStateMgr.getCurrentState().isLeader()) {
+            return;
+        }
         // cancel long-running task runs to avoid resource waste
         long currentTimeMs = System.currentTimeMillis();
         Set<TaskRun> runningTaskRuns = taskRunManager.getTaskRunScheduler().getCopiedRunningTaskRuns();
@@ -964,15 +977,15 @@ public class TaskManager implements MemoryTrackable {
             LOG.warn("task run [{}] has been running for a long time, cancel it," +
                     " created(ms):{}, timeout(s):{}", taskRun, taskRunCreatedTime, taskRunTimeout);
 
-            if (!tryTaskLock()) {
+            if (!taskRunManager.tryTaskRunLock()) {
                 continue;
             }
             try {
-                taskRunManager.killRunningTaskRun(taskRun, true);
+                taskRunManager.killRunningTaskRun(taskRun, true, "killed by TaskCleaner due to timeout");
             } catch (Exception e) {
                 LOG.warn("failed to cancel long-running task run: {}", taskRun, e);
             } finally {
-                taskUnlock();
+                taskRunManager.taskRunUnlock();
             }
         }
     }

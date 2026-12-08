@@ -472,7 +472,7 @@ public class StarRocksAssert {
                 action.run();
             }
         } catch (Exception e) {
-            Assertions.fail("create table failed");
+            Assertions.fail("create table failed: " + e.getMessage());
         } finally {
             for (Pair<String, String> t : names) {
                 try {
@@ -831,7 +831,7 @@ public class StarRocksAssert {
             withMaterializedView(sql);
             action.accept(mvName);
         } catch (Exception e) {
-            Assertions.fail();
+            Assertions.fail(e.getMessage());
         } finally {
             // Create mv may fail.
             if (!Strings.isNullOrEmpty(mvName)) {

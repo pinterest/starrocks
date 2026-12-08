@@ -21,12 +21,6 @@
 # architecure-related.
 #####################################################
 
-# HADOOP
-HADOOP_DOWNLOAD="https://archive.apache.org/dist/hadoop/common/hadoop-3.4.0/hadoop-3.4.0-aarch64.tar.gz"
-HADOOP_NAME="hadoop-3.4.0-aarch64.tar.gz"
-HADOOP_SOURCE="hadoop-3.4.0"
-HADOOP_MD5SUM="4cf40e127f27044310aae36dce23bdb1"
-
 # OPEN JDK FOR aarch64
 JDK_DOWNLOAD="https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.13%2B11/OpenJDK17U-jdk_aarch64_linux_hotspot_17.0.13_11.tar.gz"
 JDK_NAME="OpenJDK17U-jdk_aarch64_linux_hotspot_17.0.13_11.tar.gz"
@@ -46,7 +40,7 @@ JINDOSDK_SOURCE="jindosdk-4.6.8-linux-el7-aarch64"
 JINDOSDK_MD5SUM="27a4e2cd9a403c6e21079a866287d88b"
 
 # starcache
-STARCACHE_DOWNLOAD="https://cdn-thirdparty.starrocks.com/starcache/v3.5-rc4/starcache-centos7_arm64.tar.gz"
+STARCACHE_DOWNLOAD="https://cdn-thirdparty.starrocks.com/starcache/v3.5.3/starcache-centos7_arm64.tar.gz"
 STARCACHE_NAME="starcache.tar.gz"
 STARCACHE_SOURCE="starcache"
-STARCACHE_MD5SUM="652306980eb0a99d23823e75de807749"
+STARCACHE_MD5SUM="6a3648a7ea21c23a99696984d9cf846f"

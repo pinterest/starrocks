@@ -29,7 +29,7 @@ public class Tracers {
     }
 
     public enum Module {
-        NONE, ALL, BASE, OPTIMIZER, SCHEDULER, ANALYZE, MV, EXTERNAL, PARSER
+        NONE, ALL, BASE, OPTIMIZER, SCHEDULER, CLIENT, ANALYZE, MV, EXTERNAL, PARSER
     }
 
     private static final Tracer EMPTY_TRACER = new Tracer() {
@@ -80,6 +80,32 @@ public class Tracers {
         return THREAD_LOCAL.get();
     }
 
+    public static void set(Tracers tracers) {
+        THREAD_LOCAL.set(tracers);
+    }
+
+    /**
+     * Create a lightweight fork of this Tracers for use in a parallel worker thread.
+     * The fork shares the timing stopwatch, VarTracer, logTracer, and reasonTracer with
+     * the owner but gets its own TimeWatcher (to be merged back via {@link #mergeFrom}).
+     */
+    public Tracers fork(boolean retainScope) {
+        Tracers f = new Tracers();
+        f.moduleMask = this.moduleMask;
+        f.modeMask = this.modeMask;
+        f.allTracer[0] = EMPTY_TRACER;
+        f.allTracer[1] = this.allTracer[1].fork(retainScope);
+        return f;
+    }
+
+    /**
+     * Merge timer data from a forked Tracers back into this (owner) Tracers.
+     * Thread-safe — may be called from a worker thread after fork completes.
+     */
+    public void mergeFrom(Tracers other) {
+        this.allTracer[1].mergeFrom(other.allTracer[1]);
+    }
+
     /**
      * Init tracer with context and mode.
      * @param context connect context
@@ -116,6 +142,7 @@ public class Tracers {
             tracers.moduleMask |= 1 << Module.BASE.ordinal();
             tracers.moduleMask |= 1 << Module.EXTERNAL.ordinal();
             tracers.moduleMask |= 1 << Module.SCHEDULER.ordinal();
+            tracers.moduleMask |= 1 << Module.CLIENT.ordinal();
             tracers.moduleMask |= 1 << Module.MV.ordinal();
 
             tracers.modeMask |= 1 << Mode.TIMER.ordinal();
@@ -149,6 +176,22 @@ public class Tracers {
     public static boolean isSetTraceModule(Module m) {
         Tracers tracers = THREAD_LOCAL.get();
         return (tracers.moduleMask & 1 << m.ordinal()) != 0;
+    }
+
+    public static void enableTraceModule(Module m) {
+        if (m == null || m == Module.NONE) {
+            return;
+        }
+        Tracers tracers = THREAD_LOCAL.get();
+        tracers.moduleMask |= 1 << m.ordinal();
+    }
+
+    public static void enableTraceMode(Mode m) {
+        if (m == null || m == Mode.NONE) {
+            return;
+        }
+        Tracers tracers = THREAD_LOCAL.get();
+        tracers.modeMask |= 1 << m.ordinal();
     }
 
     public static void close() {

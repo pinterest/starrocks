@@ -71,7 +71,7 @@ public class MetricRepoTest extends PlanTestBase {
 
         // verify metric
         JsonMetricVisitor visitor = new JsonMetricVisitor("m");
-        MetricsAction.RequestParams params = new MetricsAction.RequestParams(true, true, true, true);
+        MetricsAction.RequestParams params = new MetricsAction.RequestParams(true, true, true, true, true);
         MetricRepo.getMetric(visitor, params);
         String json = visitor.build();
         Assertions.assertTrue(StringUtils.isNotEmpty(json));
@@ -284,29 +284,81 @@ public class MetricRepoTest extends PlanTestBase {
         try {
             // Test case 1: Config enabled - should collect metrics
             Config.enable_routine_load_lag_time_metrics = true;
-            
+
             JsonMetricVisitor visitor = new JsonMetricVisitor("test");
             MetricsAction.RequestParams params = new MetricsAction.RequestParams(true, true, true, true);
-            
+
             // This should execute line 914 and call RoutineLoadLagTimeMetricMgr.getInstance().collectRoutineLoadLagTimeMetrics(visitor)
             String result = MetricRepo.getMetric(visitor, params);
-            
+
             // Verify that the method completed successfully (no exceptions thrown)
-            Assert.assertNotNull(result);
-            
+            Assertions.assertNotNull(result);
+
             // Test case 2: Config disabled - should skip metrics collection
             Config.enable_routine_load_lag_time_metrics = false;
-            
+
             JsonMetricVisitor visitor2 = new JsonMetricVisitor("test2");
             String result2 = MetricRepo.getMetric(visitor2, params);
-            
+
             // Verify that the method completed successfully even when config is disabled
-            Assert.assertNotNull(result2);
-            
+            Assertions.assertNotNull(result2);
+
         } finally {
             // Restore original config value
             Config.enable_routine_load_lag_time_metrics = originalConfigValue;
         }
     }
 
+    @Test
+    public void testEnableTableMetricsCollect() throws Exception {
+        starRocksAssert.withDatabase("test_table_metrics").useDatabase("test_table_metrics")
+                .withTable("create table t_metrics (c1 int, c2 string)" +
+                        " distributed by hash(c1)" +
+                        " properties('replication_num'='1')");
+        Table tbl = starRocksAssert.getTable("test_table_metrics", "t_metrics");
+        TableMetricsEntity entity = TableMetricsRegistry.getInstance().getMetricsEntity(tbl.getId());
+        entity.counterScanBytesTotal.increase(512L);
+
+        boolean original = Config.enable_table_metrics_collect;
+        try {
+            // enabled: table metrics should be present
+            Config.enable_table_metrics_collect = true;
+            PrometheusMetricVisitor visitor1 = new PrometheusMetricVisitor("m");
+            MetricsAction.RequestParams params = new MetricsAction.RequestParams(true, true, true, true, true);
+            MetricRepo.getMetric(visitor1, params);
+            String output1 = visitor1.build();
+            Assertions.assertTrue(output1.contains("t_metrics"),
+                    "Table metrics should be present when enable_table_metrics_collect is true");
+
+            // disabled: table metrics should NOT be present
+            Config.enable_table_metrics_collect = false;
+            PrometheusMetricVisitor visitor2 = new PrometheusMetricVisitor("m");
+            MetricRepo.getMetric(visitor2, params);
+            String output2 = visitor2.build();
+            Assertions.assertFalse(output2.contains("t_metrics"),
+                    "Table metrics should not be present when enable_table_metrics_collect is false");
+        } finally {
+            Config.enable_table_metrics_collect = original;
+            starRocksAssert.dropDatabase("test_table_metrics");
+        }
+    }
+
+    @Test
+    public void testIcebergTimeTravelQueryMetric() {
+        MetricRepo.COUNTER_ICEBERG_TIME_TRAVEL_QUERY_TOTAL.increase(1L);
+        MetricRepo.COUNTER_ICEBERG_TIME_TRAVEL_QUERY_TOTAL_BY_TYPE.getMetric("snapshot").increase(1L);
+        MetricRepo.COUNTER_ICEBERG_TIME_TRAVEL_QUERY_TOTAL_BY_TYPE.getMetric("branch").increase(1L);
+
+        PrometheusMetricVisitor visitor = new PrometheusMetricVisitor("ut");
+        MetricsAction.RequestParams params = new MetricsAction.RequestParams(true, true, true, true, true);
+        MetricRepo.getMetric(visitor, params);
+        String output = visitor.build();
+
+        Assertions.assertTrue(output.contains("ut_iceberg_time_travel_query_total"),
+                "iceberg_time_travel_query_total should be exposed");
+        Assertions.assertTrue(output.contains("time_travel_type=\"snapshot\""),
+                "iceberg_time_travel_query_total should contain time_travel_type=snapshot");
+        Assertions.assertTrue(output.contains("time_travel_type=\"branch\""),
+                "iceberg_time_travel_query_total should contain time_travel_type=branch");
+    }
 }

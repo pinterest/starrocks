@@ -227,9 +227,14 @@ Status HiveDataSource::_init_partition_values() {
 
     auto* partition_desc = _hive_table->get_partition(_scan_range.partition_id);
     if (partition_desc == nullptr) {
+        const auto& full_path = _scan_range.full_path;
+        const auto& relative_path = _scan_range.relative_path;
+        const auto& table_name =
+                _provider->_hdfs_scan_node.__isset.table_name ? _provider->_hdfs_scan_node.table_name : "unknown";
         return Status::InternalError(
-                fmt::format("Plan inconsistency. scan_range.partition_id = {} not found in partition description map",
-                            _scan_range.partition_id));
+                fmt::format("Plan inconsistency. scan_range.partition_id = {} not found in partition description map. "
+                            "full_path = {}, relative_path = {}, table_name = {}.",
+                            _scan_range.partition_id, full_path, relative_path, table_name));
     }
 
     const auto& partition_values = partition_desc->partition_key_value_evals();
@@ -360,6 +365,14 @@ void HiveDataSource::_init_tuples_and_slots(RuntimeState* state) {
     }
     if (hdfs_scan_node.__isset.can_use_min_max_opt) {
         _use_min_max_opt = hdfs_scan_node.can_use_min_max_opt;
+    }
+    // can_use_any_column is set by PruneHDFSScanColumnRule when every queried column is
+    // a partition column and a placeholder materialized column was injected to satisfy
+    // the "at least one materialized column" requirement.  We propagate this flag so that
+    // the scanner can avoid reading that placeholder column from the data file when
+    // min/max optimization is active.
+    if (hdfs_scan_node.__isset.can_use_any_column) {
+        _can_use_any_column = hdfs_scan_node.can_use_any_column;
     }
     if (hdfs_scan_node.__isset.can_use_count_opt) {
         _use_count_opt = hdfs_scan_node.can_use_count_opt;
@@ -729,6 +742,7 @@ Status HiveDataSource::_init_scanner(RuntimeState* state) {
     scanner_params.use_file_metacache = _use_file_metacache;
 
     scanner_params.use_min_max_opt = _use_min_max_opt;
+    scanner_params.can_use_any_column = _can_use_any_column;
     scanner_params.use_count_opt = _use_count_opt;
     scanner_params.all_conjunct_ctxs = _all_conjunct_ctxs;
 
@@ -859,8 +873,8 @@ Status HiveDataSource::_init_chunk_if_needed(ChunkPtr* chunk, size_t n) {
     if ((*chunk) != nullptr && (*chunk)->num_columns() != 0) {
         return Status::OK();
     }
+    ASSIGN_OR_RETURN(*chunk, ChunkHelper::new_chunk_checked(*_tuple_desc, n));
 
-    *chunk = ChunkHelper::new_chunk(*_tuple_desc, n);
     return Status::OK();
 }
 

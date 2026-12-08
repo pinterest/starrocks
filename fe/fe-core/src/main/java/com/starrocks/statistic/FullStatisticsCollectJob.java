@@ -143,7 +143,7 @@ public class FullStatisticsCollectJob extends StatisticsCollectJob {
             String sql = Joiner.on(" UNION ALL ").join(sqlUnion);
 
             try {
-                collectStatisticSync(sql, context);
+                collectStatisticSync(sql, context, analyzeStatus);
             } catch (Exception e) {
                 failedNum++;
                 LOG.warn("collect statistics task failed in job: {}, {}", this, sql, e);
@@ -184,7 +184,10 @@ public class FullStatisticsCollectJob extends StatisticsCollectJob {
     // ($tableId, $partitionId, '$columnName', $dbId, '$dbName.$tableName', '$partitionName',
     //  $count, $dataSize, hll_deserialize('$hll'), $countNull, $maxFunction, $minFunction, NOW(), $collectionSizeFunction);
     @Override
-    public void collectStatisticSync(String sql, ConnectContext context) throws Exception {
+    public void collectStatisticSync(String sql, ConnectContext context, AnalyzeStatus analyzeStatus) throws Exception {
+        // Calculate and set remaining timeout for this SQL task
+        calculateAndSetRemainingTimeout(context, analyzeStatus);
+
         LOG.debug("statistics collect sql : " + sql);
         StatisticExecutor executor = new StatisticExecutor();
 
@@ -343,11 +346,12 @@ public class FullStatisticsCollectJob extends StatisticsCollectJob {
             context.put("minFunction", "''");
             context.put("collectionSizeFunction", "-1");
         } else if (columnType.isCollectionType()) {
-            String collectionSizeFunction = "AVG(" + (columnType.isArrayType() ? "ARRAY_LENGTH" : "MAP_SIZE") +
-                    "(" + quoteColumnKey + ")) ";
+            String collectionSizeFunction = "IFNULL(AVG(" + (columnType.isArrayType() ? "ARRAY_LENGTH" : "MAP_SIZE") +
+                    "(" + quoteColumnKey + ")), -1) ";
             long elementTypeSize = columnType.isArrayType() ? ((ArrayType) columnType).getItemType().getTypeSize() :
                     ((MapType) columnType).getKeyType().getTypeSize() + ((MapType) columnType).getValueType().getTypeSize();
-            String dataSizeFunction =  "COUNT(*) * " + elementTypeSize + " * " + collectionSizeFunction;
+            String dataSizeFunction =
+                    "COUNT(*) * " + elementTypeSize + " * GREATEST(0, " + collectionSizeFunction.trim() + ")";
             context.put("hllFunction", "'00'");
             context.put("countNullFunction", "0");
             context.put("maxFunction", "''");

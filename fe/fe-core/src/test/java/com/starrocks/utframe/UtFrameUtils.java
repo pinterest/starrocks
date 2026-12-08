@@ -61,11 +61,11 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
+import com.starrocks.catalog.mv.MVTimelinessArbiter;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.FeConstants;
-import com.starrocks.common.NotImplementedException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.io.DataOutputBuffer;
 import com.starrocks.common.io.Writable;
@@ -171,6 +171,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
@@ -180,6 +181,7 @@ import static com.starrocks.sql.plan.PlanTestBase.setPartitionStatistics;
 public class UtFrameUtils {
     private static final AtomicInteger INDEX = new AtomicInteger(0);
     private static final AtomicBoolean CREATED_MIN_CLUSTER = new AtomicBoolean(false);
+    private static final Map<Integer, PortReservation> RESERVED_PORTS = new ConcurrentHashMap<>();
 
     public static final String CREATE_STATISTICS_TABLE_STMT = "CREATE TABLE `table_statistic_v1` (\n" +
                 "  `table_id` bigint(20) NOT NULL COMMENT \"\",\n" +
@@ -202,6 +204,37 @@ public class UtFrameUtils {
                 "\"replication_num\" = \"1\",\n" +
                 "\"in_memory\" = \"false\"\n" +
                 ");";
+
+    static {
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            for (PortReservation reservation : RESERVED_PORTS.values()) {
+                reservation.close();
+            }
+        }));
+    }
+
+    private static class PortReservation {
+        private final RandomAccessFile accessFile;
+        private final FileLock lock;
+
+        private PortReservation(RandomAccessFile accessFile, FileLock lock) {
+            this.accessFile = accessFile;
+            this.lock = lock;
+        }
+
+        private void close() {
+            try {
+                lock.release();
+            } catch (Exception ignored) {
+                // ignore
+            }
+            try {
+                accessFile.close();
+            } catch (Exception ignored) {
+                // ignore
+            }
+        }
+    }
 
     // Help to create a mocked ConnectContext.
     public static ConnectContext createDefaultCtx() {
@@ -265,10 +298,6 @@ public class UtFrameUtils {
         // start fe in "STARROCKS_HOME/fe/mocked/"
         MockedFrontend frontend = MockedFrontend.getInstance();
         Map<String, String> feConfMap = Maps.newHashMap();
-        // TODO: support startBDB = false in shared-data mode
-        if (!startBDB && runMode == RunMode.SHARED_DATA) {
-            throw new NotImplementedException("Have to set 'startBDB = true' when creating a shared-data cluster");
-        }
         // set additional fe config
         if (startBDB) {
             feConfMap.put("edit_log_port", String.valueOf(findValidPort()));
@@ -276,7 +305,7 @@ public class UtFrameUtils {
 
         feConfMap.put("run_mode", runMode.getName());
         if (runMode == RunMode.SHARED_DATA) {
-            feConfMap.put("cloud_native_meta_port", String.valueOf(findValidPort()));
+            feConfMap.put("cloud_native_meta_port", "0"); // auto detect available port
             feConfMap.put("enable_load_volume_from_conf", "true");
             feConfMap.put("cloud_native_storage_type", "S3");
             feConfMap.put("aws_s3_path", "dummy_unittest_bucket/dummy_sub_path");
@@ -345,9 +374,7 @@ public class UtFrameUtils {
 
     // create a min starrocks cluster with the given runMode
     public static void createMinStarRocksCluster(RunMode runMode) {
-        // TODO: support creating shared-data cluster without the real BDBJE journal
-        boolean startBdb = (runMode == RunMode.SHARED_DATA);
-        createMinStarRocksCluster(startBdb, runMode);
+        createMinStarRocksCluster(false, runMode);
     }
 
     public static Backend addMockBackend(int backendId, String host, int beThriftPort) throws Exception {
@@ -426,27 +453,41 @@ public class UtFrameUtils {
     }
 
     public static int findValidPort() {
-        String starRocksHome = System.getenv("STARROCKS_HOME");
-        File portDir = new File(starRocksHome + "/fe/ut_ports");
-        if (!portDir.exists()) {
-            Preconditions.checkState(portDir.mkdirs());
+        File portDir = getUtPortDir();
+        if (!portDir.exists() && !portDir.mkdirs()) {
+            throw new IllegalStateException("Failed to create ut port dir: " + portDir.getAbsolutePath());
         }
-        for (int i = 0; i < 10; i++) {
+        for (int i = 0; i < 50; i++) {
             try (ServerSocket socket = new ServerSocket(0)) {
                 socket.setReuseAddress(true);
                 int port = socket.getLocalPort();
-                File file = new File(starRocksHome + "/fe/ut_ports/" + port);
-                if (file.exists()) {
+                if (RESERVED_PORTS.containsKey(port)) {
                     continue;
                 }
 
-                RandomAccessFile accessFile = new RandomAccessFile(file, "rws");
-                FileLock lock = accessFile.getChannel().tryLock();
+                File file = new File(portDir, String.valueOf(port));
+                RandomAccessFile accessFile = new RandomAccessFile(file, "rw");
+                FileLock lock;
+                try {
+                    lock = accessFile.getChannel().tryLock();
+                } catch (Exception e) {
+                    accessFile.close();
+                    throw e;
+                }
                 if (lock == null) {
+                    accessFile.close();
                     continue;
                 }
 
-                System.out.println("find valid port " + port + new Date());
+                PortReservation reservation = new PortReservation(accessFile, lock);
+                PortReservation existing = RESERVED_PORTS.putIfAbsent(port, reservation);
+                if (existing != null) {
+                    reservation.close();
+                    continue;
+                }
+
+                System.out.println("find valid port " + port + " at " + new Date()
+                        + ", lock dir: " + portDir.getAbsolutePath());
                 return port;
             } catch (Exception e) {
                 e.printStackTrace();
@@ -455,6 +496,22 @@ public class UtFrameUtils {
         }
 
         throw new RuntimeException("can not find valid port");
+    }
+
+    private static File getUtPortDir() {
+        String customDir = System.getenv("STARROCKS_UT_PORT_DIR");
+        if (!Strings.isNullOrEmpty(customDir)) {
+            return new File(customDir);
+        }
+        String starRocksHome = System.getenv("STARROCKS_HOME");
+        if (!Strings.isNullOrEmpty(starRocksHome)) {
+            return new File(starRocksHome + "/fe/ut_ports");
+        }
+        File tmpDir = new File(System.getProperty("java.io.tmpdir"), "starrocks_ut_ports");
+        if (tmpDir.exists() || tmpDir.mkdirs()) {
+            return tmpDir;
+        }
+        return tmpDir;
     }
 
     /**
@@ -643,13 +700,13 @@ public class UtFrameUtils {
             if (statementBase instanceof InsertStmt) {
                 scheduler = new DefaultCoordinator.Factory().createInsertScheduler(context,
                             execPlan.getFragments(), execPlan.getScanNodes(),
-                            execPlan.getDescTbl().toThrift());
+                            execPlan.getDescTbl().toThrift(), execPlan);
             } else {
                 throw new RuntimeException("can only handle insert DML");
             }
         } else {
             scheduler = new DefaultCoordinator.Factory().createQueryScheduler(context,
-                        execPlan.getFragments(), execPlan.getScanNodes(), execPlan.getDescTbl().toThrift());
+                        execPlan.getFragments(), execPlan.getScanNodes(), execPlan.getDescTbl().toThrift(), execPlan);
         }
 
         return scheduler;
@@ -811,7 +868,8 @@ public class UtFrameUtils {
             String dropMv = String.format("drop materialized view if exists `%s`.`%s`;", dbName, mvName);
             connectContext.executeSql(dropMv);
             starRocksAssert.useDatabase(dbName);
-            starRocksAssert.withAsyncMvAndRefresh(entry.getValue());
+            // no need to refresh
+            starRocksAssert.withMaterializedView(entry.getValue());
         }
 
         // mock be core stat
@@ -1250,6 +1308,7 @@ public class UtFrameUtils {
 
     public static void setPartitionVersion(Partition partition, long version) {
         partition.getDefaultPhysicalPartition().setVisibleVersion(version, System.currentTimeMillis());
+        partition.getDefaultPhysicalPartition().setDataVersion(version);
         MaterializedIndex baseIndex = partition.getDefaultPhysicalPartition().getBaseIndex();
         List<Tablet> tablets = baseIndex.getTablets();
         for (Tablet tablet : tablets) {
@@ -1275,11 +1334,12 @@ public class UtFrameUtils {
     public static void mockTimelinessForAsyncMVTest(ConnectContext connectContext) {
         new MockUp<MvRefreshArbiter>() {
             /**
-             * {@link MvRefreshArbiter#getMVTimelinessUpdateInfo(MaterializedView, boolean)}
+             * {@link MvRefreshArbiter#getMVTimelinessUpdateInfo(MaterializedView,
+             * com.starrocks.catalog.mv.MVTimelinessArbiter.QueryRewriteParams)}
              */
             @Mock
             public MvUpdateInfo getMVTimelinessUpdateInfo(MaterializedView mv,
-                                                          boolean isQueryRewrite) {
+                                                          MVTimelinessArbiter.QueryRewriteParams queryRewriteParams) {
                 return MvUpdateInfo.noRefresh(mv);
             }
         };
@@ -1343,8 +1403,6 @@ public class UtFrameUtils {
 
             // Disable text based rewrite by default.
             connectContext.getSessionVariable().setEnableMaterializedViewTextMatchRewrite(false);
-            // disable mv analyze stats in FE UTs
-            connectContext.getSessionVariable().setAnalyzeForMv("");
             connectContext.getSessionVariable().setTraceLogLevel(10);
         }
 
@@ -1389,10 +1447,10 @@ public class UtFrameUtils {
                 if (stmt instanceof InsertStmt) {
                     InsertStmt insertStmt = (InsertStmt) stmt;
                     TableName tableName = insertStmt.getTableName();
-                    Database testDb = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
-                    OlapTable tbl = ((OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
-                                .getTable(testDb.getFullName(), tableName.getTbl()));
-                    if (tbl != null) {
+                    Table table = GlobalStateMgr.getCurrentState().getLocalMetastore()
+                            .getTable(tableName.getDb(), tableName.getTbl());
+                    if (table instanceof OlapTable) {
+                        OlapTable tbl = (OlapTable) table;
                         for (Long partitionId : insertStmt.getTargetPartitionIds()) {
                             Partition partition = tbl.getPartition(partitionId);
                             setPartitionVersion(partition, partition.getDefaultPhysicalPartition().getVisibleVersion() + 1);
@@ -1401,10 +1459,11 @@ public class UtFrameUtils {
                 } else if (stmt instanceof DeleteStmt) {
                     DeleteStmt delete = (DeleteStmt) stmt;
                     TableName tableName = delete.getTableName();
-                    Database testDb = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
-                    OlapTable tbl = ((OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
-                                .getTable(testDb.getFullName(), tableName.getTbl()));
-                    tbl.setHasDelete();
+                    Table table = GlobalStateMgr.getCurrentState().getLocalMetastore()
+                            .getTable(tableName.getDb(), tableName.getTbl());
+                    if (table instanceof OlapTable) {
+                        ((OlapTable) table).setHasDelete();
+                    }
                 }
             }
         };

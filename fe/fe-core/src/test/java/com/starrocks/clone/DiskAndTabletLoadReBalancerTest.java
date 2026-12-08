@@ -17,6 +17,8 @@ package com.starrocks.clone;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.catalog.CatalogRecycleBin;
+import com.starrocks.catalog.ColocateTableIndex;
 import com.starrocks.catalog.DataProperty;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DiskInfo;
@@ -38,7 +40,9 @@ import com.starrocks.catalog.TabletMeta;
 import com.starrocks.clone.BalanceStat.BalanceType;
 import com.starrocks.clone.DiskAndTabletLoadReBalancer.BackendBalanceState;
 import com.starrocks.common.Config;
+import com.starrocks.common.Pair;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LocalMetastore;
 import com.starrocks.system.Backend;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.thrift.TStorageMedium;
@@ -51,6 +55,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public class DiskAndTabletLoadReBalancerTest {
 
@@ -124,64 +129,35 @@ public class DiskAndTabletLoadReBalancerTest {
         DataProperty dataProperty = new DataProperty(medium);
         partitionInfo.addPartition(partitionId, dataProperty, (short) 1, false);
         DistributionInfo distributionInfo = new HashDistributionInfo(6, Lists.newArrayList());
+
         Partition partition = new Partition(partitionId, physicalPartitionId, "partition", materializedIndex, distributionInfo);
+        PhysicalPartition physicalPartition = new PhysicalPartition(physicalPartitionId, "partition", partitionId,
+                materializedIndex);
+        partition.addSubPartition(physicalPartition);
+
         OlapTable table = new OlapTable(tableId, "table", Lists.newArrayList(), KeysType.AGG_KEYS, partitionInfo,
                 distributionInfo);
         table.addPartition(partition);
+
         Database database = new Database(dbId, "database");
         database.registerTableUnlocked(table);
 
-        PhysicalPartition physicalPartition = new PhysicalPartition(physicalPartitionId, "partition", partitionId,
-                materializedIndex);
+        LocalMetastore metastore = new LocalMetastore(globalStateMgr, new CatalogRecycleBin(), new ColocateTableIndex());
+        metastore.unprotectCreateDb(database);
 
         new Expectations() {
             {
                 GlobalStateMgr.getCurrentState();
                 result = globalStateMgr;
-                minTimes = 0;
 
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getDbIdsIncludeRecycleBin();
-                result = Lists.newArrayList(dbId);
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getDbIncludeRecycleBin(dbId);
-                result = database;
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getTableIncludeRecycleBin((Database) any, anyLong);
-                result = table;
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getTablesIncludeRecycleBin((Database) any);
-                result = Lists.newArrayList(table);
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore()
-                        .getPhysicalPartitionIncludeRecycleBin((OlapTable) any, anyLong);
-                result = physicalPartition;
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getAllPartitionsIncludeRecycleBin((OlapTable) any);
-                result = Lists.newArrayList(partition);
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore()
-                        .getReplicationNumIncludeRecycleBin((PartitionInfo) any, anyLong);
-                result = (short) 1;
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore()
-                        .getDataPropertyIncludeRecycleBin((PartitionInfo) any, anyLong);
-                result = dataProperty;
-                minTimes = 0;
+                GlobalStateMgr.getCurrentState().getLocalMetastore();
+                result = metastore;
 
                 GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
                 result = infoService;
-                minTimes = 0;
 
                 GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
                 result = invertedIndex;
-                minTimes = 0;
             }
         };
 
@@ -297,63 +273,31 @@ public class DiskAndTabletLoadReBalancerTest {
         partitionInfo.addPartition(partitionId, dataProperty, (short) 3, false);
         DistributionInfo distributionInfo = new HashDistributionInfo(3, Lists.newArrayList());
         Partition partition = new Partition(partitionId, physicalPartitionId, "partition", materializedIndex, distributionInfo);
+        PhysicalPartition physicalPartition = new PhysicalPartition(physicalPartitionId, "partition", partitionId,
+                materializedIndex);
+        partition.addSubPartition(physicalPartition);
         OlapTable table = new OlapTable(tableId, "table", Lists.newArrayList(), KeysType.AGG_KEYS, partitionInfo,
                 distributionInfo);
         table.addPartition(partition);
         Database database = new Database(dbId, "database");
         database.registerTableUnlocked(table);
 
-        PhysicalPartition physicalPartition = new PhysicalPartition(physicalPartitionId, "partition", partitionId,
-                materializedIndex);
+        LocalMetastore metastore = new LocalMetastore(globalStateMgr, new CatalogRecycleBin(), new ColocateTableIndex());
+        metastore.unprotectCreateDb(database);
 
         new Expectations() {
             {
                 GlobalStateMgr.getCurrentState();
                 result = globalStateMgr;
-                minTimes = 0;
 
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getDbIdsIncludeRecycleBin();
-                result = Lists.newArrayList(dbId);
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getDbIncludeRecycleBin(dbId);
-                result = database;
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getTableIncludeRecycleBin((Database) any, anyLong);
-                result = table;
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getTablesIncludeRecycleBin((Database) any);
-                result = Lists.newArrayList(table);
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore()
-                        .getPhysicalPartitionIncludeRecycleBin((OlapTable) any, anyLong);
-                result = physicalPartition;
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getPartitionsIncludeRecycleBin((OlapTable) any);
-                result = Lists.newArrayList(partition);
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore()
-                        .getReplicationNumIncludeRecycleBin((PartitionInfo) any, anyLong);
-                result = (short) 1;
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore()
-                        .getDataPropertyIncludeRecycleBin((PartitionInfo) any, anyLong);
-                result = dataProperty;
-                minTimes = 0;
+                GlobalStateMgr.getCurrentState().getLocalMetastore();
+                result = metastore;
 
                 GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
                 result = infoService;
-                minTimes = 0;
 
                 GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
                 result = invertedIndex;
-                minTimes = 0;
             }
         };
 
@@ -485,78 +429,40 @@ public class DiskAndTabletLoadReBalancerTest {
         DistributionInfo distributionInfo = new HashDistributionInfo(6, Lists.newArrayList());
         Partition partition1 = new Partition(partitionId1, physicalPartitionId1,
                 "partition1", materializedIndex, distributionInfo);
+        PhysicalPartition physicalPartition1 = new PhysicalPartition(physicalPartitionId1, "partition1", partitionId1,
+                materializedIndex);
+        partition1.addSubPartition(physicalPartition1);
+
         Partition partition2 = new Partition(partitionId2, physicalPartitionId2,
                 "partition2", materializedIndex, distributionInfo);
+        PhysicalPartition physicalPartition2 = new PhysicalPartition(physicalPartitionId2, "partition2", partitionId2,
+                materializedIndex);
+        partition2.addSubPartition(physicalPartition2);
+
         OlapTable table = new OlapTable(tableId, "table", Lists.newArrayList(), KeysType.AGG_KEYS, partitionInfo,
                 distributionInfo);
         table.addPartition(partition1);
         table.addPartition(partition2);
+
         Database database = new Database(dbId, "database");
         database.registerTableUnlocked(table);
 
-        PhysicalPartition physicalPartition1 = new PhysicalPartition(physicalPartitionId1, "partition1", partitionId1,
-                materializedIndex);
-        PhysicalPartition physicalPartition2 = new PhysicalPartition(physicalPartitionId2, "partition2", partitionId2,
-                materializedIndex);
+        LocalMetastore metastore = new LocalMetastore(globalStateMgr, new CatalogRecycleBin(), new ColocateTableIndex());
+        metastore.unprotectCreateDb(database);
 
         new Expectations() {
             {
                 GlobalStateMgr.getCurrentState();
                 result = globalStateMgr;
-                minTimes = 0;
 
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getDbIdsIncludeRecycleBin();
-                result = Lists.newArrayList(dbId);
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getDbIncludeRecycleBin(dbId);
-                result = database;
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getTableIncludeRecycleBin((Database) any, anyLong);
-                result = table;
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getTablesIncludeRecycleBin((Database) any);
-                result = Lists.newArrayList(table);
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore()
-                        .getPhysicalPartitionIncludeRecycleBin((OlapTable) any, physicalPartitionId1);
-                result = physicalPartition1;
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore()
-                        .getPhysicalPartitionIncludeRecycleBin((OlapTable) any, physicalPartitionId2);
-                result = physicalPartition2;
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getAllPartitionsIncludeRecycleBin((OlapTable) any);
-                result = Lists.newArrayList(partition1, partition2);
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore()
-                        .getReplicationNumIncludeRecycleBin((PartitionInfo) any, anyLong);
-                result = (short) 1;
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore()
-                        .getDataPropertyIncludeRecycleBin((PartitionInfo) any, partitionId1);
-                result = dataProperty1;
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore()
-                        .getDataPropertyIncludeRecycleBin((PartitionInfo) any, partitionId2);
-                result = dataProperty2;
-                minTimes = 0;
+                GlobalStateMgr.getCurrentState().getLocalMetastore();
+                result = metastore;
 
                 GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
                 result = infoService;
-                minTimes = 0;
 
                 GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
                 result = invertedIndex;
-                minTimes = 0;
             }
         };
 
@@ -701,63 +607,33 @@ public class DiskAndTabletLoadReBalancerTest {
         partitionInfo.addPartition(partitionId, dataProperty, (short) 1, false);
         DistributionInfo distributionInfo = new HashDistributionInfo(6, Lists.newArrayList());
         Partition partition = new Partition(partitionId, physicalPartitionId, "partition", materializedIndex, distributionInfo);
+        PhysicalPartition physicalPartition = new PhysicalPartition(physicalPartitionId, "partition", partitionId,
+                materializedIndex);
+        partition.addSubPartition(physicalPartition);
+
         OlapTable table = new OlapTable(tableId, "table", Lists.newArrayList(), KeysType.AGG_KEYS, partitionInfo,
                 distributionInfo);
         table.addPartition(partition);
+
         Database database = new Database(dbId, "database");
         database.registerTableUnlocked(table);
 
-        PhysicalPartition physicalPartition = new PhysicalPartition(physicalPartitionId, "partition", partitionId,
-                materializedIndex);
+        LocalMetastore metastore = new LocalMetastore(globalStateMgr, new CatalogRecycleBin(), new ColocateTableIndex());
+        metastore.unprotectCreateDb(database);
 
         new Expectations() {
             {
                 GlobalStateMgr.getCurrentState();
                 result = globalStateMgr;
-                minTimes = 0;
 
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getDbIdsIncludeRecycleBin();
-                result = Lists.newArrayList(dbId);
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getDbIncludeRecycleBin(dbId);
-                result = database;
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getTableIncludeRecycleBin((Database) any, anyLong);
-                result = table;
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getTablesIncludeRecycleBin((Database) any);
-                result = Lists.newArrayList(table);
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore()
-                        .getPhysicalPartitionIncludeRecycleBin((OlapTable) any, anyLong);
-                result = physicalPartition;
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore().getAllPartitionsIncludeRecycleBin((OlapTable) any);
-                result = Lists.newArrayList(partition);
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore()
-                        .getReplicationNumIncludeRecycleBin((PartitionInfo) any, anyLong);
-                result = (short) 1;
-                minTimes = 0;
-
-                GlobalStateMgr.getCurrentState().getLocalMetastore()
-                        .getDataPropertyIncludeRecycleBin((PartitionInfo) any, anyLong);
-                result = dataProperty;
-                minTimes = 0;
+                GlobalStateMgr.getCurrentState().getLocalMetastore();
+                result = metastore;
 
                 GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
                 result = infoService;
-                minTimes = 0;
 
                 GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
                 result = invertedIndex;
-                minTimes = 0;
             }
         };
 
@@ -904,5 +780,71 @@ public class DiskAndTabletLoadReBalancerTest {
         Assertions.assertEquals((Long) pathHash14, pathHash);
         lState.addUsedCapacity(pathHash14, 2 * tabletDataSize);
         Assertions.assertEquals((Long) pathHash13, lState.getLowestLoadPath());
+    }
+
+    /**
+     * Test that demonstrates why Double.compare is necessary for NaN handling.
+     * Manual comparisons with NaN always return false, which can violate
+     * Comparator transitivity contract. Double.compare handles NaN consistently.
+     */
+    @Test
+    public void testDoubleCompareHandlesNaNCorrectly() {
+        double nan = Double.NaN;
+        double normal = 0.5;
+
+        // Manual comparisons with NaN always return false - this is problematic for Comparators
+        Assertions.assertFalse(nan > normal);
+        Assertions.assertFalse(nan < normal);
+        Assertions.assertFalse(nan == normal);
+        Assertions.assertFalse(Math.abs(nan - normal) < 1e-6);
+
+        // Double.compare handles NaN consistently (NaN is considered greater than any other value)
+        // This ensures Comparator transitivity is maintained
+        Assertions.assertTrue(Double.compare(nan, normal) > 0);
+        Assertions.assertTrue(Double.compare(normal, nan) < 0);
+        Assertions.assertEquals(0, Double.compare(nan, nan));
+    }
+
+    /**
+     * Test sorting with multiple NaN values to verify Comparator transitivity.
+     * This test ensures that sorting a list containing multiple NaN values
+     * does not throw IllegalArgumentException due to transitivity violation.
+     */
+    @Test
+    public void testSortingWithMultipleNaNValues() {
+        Map<Long, Pair<Long, Long>> diskCapMap = Maps.newHashMap();
+        // Multiple backends with zero capacity (all produce NaN)
+        diskCapMap.put(1L, Pair.create(0L, 0L));  // NaN
+        diskCapMap.put(2L, Pair.create(0L, 0L));  // NaN
+        diskCapMap.put(3L, Pair.create(1000L, 500L));  // 0.5
+        diskCapMap.put(4L, Pair.create(1000L, 300L));  // 0.3
+        diskCapMap.put(5L, Pair.create(0L, 0L));  // NaN
+
+        DiskAndTabletLoadReBalancer.DiskBalanceChecker checker =
+                new DiskAndTabletLoadReBalancer.DiskBalanceChecker(diskCapMap);
+
+        List<Pair<Long, Set<Long>>> tablets = new ArrayList<>();
+        tablets.add(Pair.create(1L, com.google.common.collect.Sets.newHashSet(100L)));
+        tablets.add(Pair.create(2L, com.google.common.collect.Sets.newHashSet(200L)));
+        tablets.add(Pair.create(3L, com.google.common.collect.Sets.newHashSet(300L)));
+        tablets.add(Pair.create(4L, com.google.common.collect.Sets.newHashSet(400L)));
+        tablets.add(Pair.create(5L, com.google.common.collect.Sets.newHashSet(500L)));
+
+        // Sort multiple times to increase chance of hitting transitivity issues
+        for (int i = 0; i < 10; i++) {
+            Assertions.assertDoesNotThrow(() -> {
+                tablets.sort((t1, t2) -> {
+                    if (t1.second.size() != t2.second.size()) {
+                        return t2.second.size() - t1.second.size();
+                    } else {
+                        double percent1 = checker.getDiskUsedPercent(t1.first);
+                        double percent2 = checker.getDiskUsedPercent(t2.first);
+                        return Double.compare(percent2, percent1);
+                    }
+                });
+            });
+        }
+
+        Assertions.assertEquals(5, tablets.size());
     }
 }

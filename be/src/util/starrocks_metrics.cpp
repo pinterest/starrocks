@@ -55,12 +55,6 @@ StarRocksMetrics::StarRocksMetrics() : _metrics(_s_registry_name) {
     REGISTER_STARROCKS_METRIC(query_scan_bytes);
     REGISTER_STARROCKS_METRIC(query_scan_rows);
 
-    REGISTER_STARROCKS_METRIC(pipe_scan_executor_queuing);
-    REGISTER_STARROCKS_METRIC(pipe_driver_schedule_count);
-    REGISTER_STARROCKS_METRIC(pipe_driver_execution_time);
-    REGISTER_STARROCKS_METRIC(pipe_driver_queue_len);
-    REGISTER_STARROCKS_METRIC(pipe_poller_block_queue_len);
-
     REGISTER_STARROCKS_METRIC(load_channel_add_chunks_total);
     REGISTER_STARROCKS_METRIC(load_channel_add_chunks_eos_total);
     REGISTER_STARROCKS_METRIC(load_channel_add_chunks_duration_us);
@@ -73,6 +67,15 @@ StarRocksMetrics::StarRocksMetrics() : _metrics(_s_registry_name) {
     REGISTER_STARROCKS_METRIC(async_delta_writer_task_execute_duration_us);
     REGISTER_STARROCKS_METRIC(async_delta_writer_task_pending_duration_us);
 
+    REGISTER_STARROCKS_METRIC(load_spill_local_blocks_read_total);
+    REGISTER_STARROCKS_METRIC(load_spill_local_blocks_write_total);
+    REGISTER_STARROCKS_METRIC(load_spill_remote_blocks_read_total);
+    REGISTER_STARROCKS_METRIC(load_spill_remote_blocks_write_total);
+    REGISTER_STARROCKS_METRIC(load_spill_local_bytes_read_total);
+    REGISTER_STARROCKS_METRIC(load_spill_local_bytes_write_total);
+    REGISTER_STARROCKS_METRIC(load_spill_remote_bytes_read_total);
+    REGISTER_STARROCKS_METRIC(load_spill_remote_bytes_write_total);
+
     REGISTER_STARROCKS_METRIC(delta_writer_commit_task_total);
     REGISTER_STARROCKS_METRIC(delta_writer_wait_flush_task_total);
     REGISTER_STARROCKS_METRIC(delta_writer_wait_flush_duration_us);
@@ -81,6 +84,7 @@ StarRocksMetrics::StarRocksMetrics() : _metrics(_s_registry_name) {
     REGISTER_STARROCKS_METRIC(delta_writer_txn_commit_duration_us);
 
     REGISTER_STARROCKS_METRIC(memtable_flush_total);
+    REGISTER_STARROCKS_METRIC(memtable_finalize_task_total);
     REGISTER_STARROCKS_METRIC(memtable_finalize_duration_us);
     REGISTER_STARROCKS_METRIC(memtable_flush_duration_us);
     REGISTER_STARROCKS_METRIC(memtable_flush_io_time_us);
@@ -90,6 +94,7 @@ StarRocksMetrics::StarRocksMetrics() : _metrics(_s_registry_name) {
     REGISTER_STARROCKS_METRIC(segment_flush_duration_us);
     REGISTER_STARROCKS_METRIC(segment_flush_io_time_us);
     REGISTER_STARROCKS_METRIC(segment_flush_bytes_total);
+    REGISTER_STARROCKS_METRIC(segment_file_not_found_total);
 
     REGISTER_STARROCKS_METRIC(update_rowset_commit_request_total);
     REGISTER_STARROCKS_METRIC(update_rowset_commit_request_failed);
@@ -111,6 +116,8 @@ StarRocksMetrics::StarRocksMetrics() : _metrics(_s_registry_name) {
     REGISTER_STARROCKS_METRIC(primary_key_table_error_state_total);
     REGISTER_STARROCKS_METRIC(primary_key_wait_apply_done_duration_ms);
     REGISTER_STARROCKS_METRIC(primary_key_wait_apply_done_total);
+    REGISTER_STARROCKS_METRIC(pk_index_sst_read_error_total);
+    REGISTER_STARROCKS_METRIC(pk_index_sst_write_error_total);
 
     // clone
     _metrics.register_metric("clone_task_copy_bytes", MetricLabels().add("type", "INTER_NODE"),

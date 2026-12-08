@@ -222,6 +222,10 @@ public class RangePartitionInfo extends PartitionInfo {
         }
         newRange = Range.closedOpen(lowKey, newRangeUpper);
 
+        if (lastRange != null) {
+            RangeUtils.checkRangeIntersect(newRange, lastRange);
+        }
+        
         if (currentRange != null) {
             // check if range intersected
             RangeUtils.checkRangeIntersect(newRange, currentRange);
@@ -324,6 +328,18 @@ public class RangePartitionInfo extends PartitionInfo {
         } else {
             return idToRange;
         }
+    }
+
+    // return ranges without empty ranges, like shadow partition range
+    public Map<Long, Range<PartitionKey>> getNonEmptyRanges(boolean isTemp) {
+        Set<Map.Entry<Long, Range<PartitionKey>>> entrySet = null;
+        if (isTemp) {
+            entrySet = idToTempRange.entrySet();
+        } else {
+            entrySet = idToRange.entrySet();
+        }
+        return entrySet.stream().filter(x -> !x.getValue().isEmpty())
+                .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
     }
 
     public Range<PartitionKey> getRange(long partitionId) {

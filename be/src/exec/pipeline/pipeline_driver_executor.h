@@ -95,6 +95,8 @@ public:
 
     void bind_cpus(const CpuUtil::CpuIds& cpuids, const std::vector<CpuUtil::CpuIds>& borrowed_cpuids) override;
 
+    ExecStateReporter* exec_state_reporter() { return _exec_state_reporter.get(); }
+
 private:
     using Base = FactoryMethod<DriverExecutor, GlobalDriverExecutor>;
     void _worker_thread();
@@ -122,8 +124,6 @@ private:
     std::atomic_int64_t _driver_execution_ns = 0;
 
     // metrics
-    std::unique_ptr<UIntGauge> _driver_queue_len;
-    std::unique_ptr<UIntGauge> _driver_poller_block_queue_len;
     DriverExecutorMetrics* _metrics;
 };
 

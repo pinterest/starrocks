@@ -4,6 +4,8 @@ displayed_sidebar: docs
 
 # システム変数
 
+import VariableWarehouse from '../_assets/commonMarkdown/variable_warehouse.mdx'
+
 StarRocks は、多くのシステム変数を提供しており、要件に応じて設定や変更が可能です。このセクションでは、StarRocks がサポートする変数について説明します。これらの変数の設定を確認するには、MySQL クライアントで [SHOW VARIABLES](sql-statements/cluster-management/config_vars/SHOW_VARIABLES.md) コマンドを実行します。また、[SET](sql-statements/cluster-management/config_vars/SET.md) コマンドを使用して、変数を動的に設定または変更することもできます。これらの変数は、システム全体でグローバルに、現在のセッションのみで、または単一のクエリ文でのみ有効にすることができます。
 
 StarRocks の変数は、MySQL の変数セットを参照していますが、**一部の変数は MySQL クライアントプロトコルとの互換性のみを持ち、MySQL データベースでは機能しません**。
@@ -66,6 +68,8 @@ SET GLOBAL query_mem_limit = 137438953472;
 * activate_all_roles_on_login
 * character_set_database
 * default_rowset_type
+* enable_reduce_cast_varchar_expr_sync_type
+* enable_reduce_cast_varchar_length_inheritance
 * enable_query_queue_select
 * enable_query_queue_statistic
 * enable_query_queue_load
@@ -451,16 +455,49 @@ MySQL クライアント互換性のために使用されます。実際の用�
 * **デフォルト**: true
 * **導入バージョン**: v3.3.0
 
+### enable_group_execution
+
+* **説明**: Colocate Group Executionを有効化するかどうか。Colocate Group Executionは物理的なデータ分割を活用する実行パターンであり、固定数のスレッドがそれぞれのデータ範囲を順次処理することで局所性とスループットを向上させます。この機能を有効化するとメモリ使用量を削減できます。
+* **デフォルト**: true
+* **導入バージョン**: v3.3
+
 ### enable_group_level_query_queue (global)
 
 * **説明**: リソースグループレベルの[クエリキュー](../administration/management/resource_management/query_queues.md)を有効にするかどうか。
 * **デフォルト**: false、つまりこの機能は無効です。
 * **導入バージョン**: v3.1.4
 
+### enable_insert_partial_update
+
+* **説明**：主キーテーブルに対するINSERTステートメントの部分更新を有効化するかどうか。この項目が `true`（デフォルト）に設定されている場合、INSERT ステートメントで指定された列がサブセット（テーブル内のすべての非生成列の数より少ない）であるとき、システムは部分更新を実行し、指定された列のみを更新しながら他の列の既存値を保持します。`false` に設定すると、システムは既存の値を保持する代わりに、指定されていない列に対してデフォルト値を使用します。この機能は、主キーテーブルの特定の列を更新する際に他の列の値に影響を与えない場合に特に有用です。
+* **デフォルト値**：true
+* **導入バージョン**：v3.3.20、v3.4.9、v3.5.8、v4.0.2
+
 ### enable_iceberg_metadata_cache
 
 * **説明**: Iceberg テーブルのポインタとパーティション名をキャッシュするかどうか。v3.2.1 から v3.2.3 では、メタストアサービスに関係なく、このパラメータはデフォルトで `true` に設定されています。v3.2.4 以降では、Iceberg クラスタがメタストアとして AWS Glue を使用している場合、このパラメータはデフォルトで `true` に設定されています。ただし、Iceberg クラスタが Hive メタストアなどの他のメタストアサービスを使用している場合、このパラメータはデフォルトで `false` に設定されています。
 * **導入バージョン**: v3.2.1
+
+### max_unknown_string_meta_length (global)
+
+* **説明**: 文字列列の最大長が不明な場合にメタデータで使用するフォールバック長。メタデータの長さが実際より小さいと、一部の BI ツールで空値や切り詰めが発生する可能性があります。`0` 以下は `64` にフォールバックします。有効範囲は `1` ～ `1048576`。
+* **デフォルト**: 64
+* **データ型**: Int
+* **導入バージョン**: v3.5.13
+
+### enable_reduce_cast_varchar_length_inheritance (global)
+
+* **説明**: `ReduceCastRule` が同一型の `VARCHAR -> VARCHAR` cast を削除する際に、ターゲットの `VARCHAR(N)` 長を保持するかどうかを制御します。これを有効にすると、`CAST(col AS VARCHAR(N))` のような文で prepare と execute の結果セットメタデータを一致させることができます。
+* **デフォルト**: false
+* **データ型**: Boolean
+* **導入バージョン**: v3.5.16
+
+### enable_reduce_cast_varchar_expr_sync_type (global)
+
+* **説明**: `ReduceCastRule` が同一型の `VARCHAR -> VARCHAR` cast を削除した後、再利用される planner `Expr` の `type` と `originType` を書き換え後の `VARCHAR(N)` に同期するかどうかを制御します。
+* **デフォルト**: true
+* **データ型**: Boolean
+* **導入バージョン**: v3.5.16
 
 ### enable_metadata_profile
 
@@ -482,6 +519,18 @@ MySQL クライアント互換性のために使用されます。実際の用�
 * **説明**: 列の統計情報（`min`、`max`、`null count`、`row size`、および`ndv`（puffin ファイルが存在する場合））を取得するかどうか。この項目を `false` に設定すると、行数情報のみが収集されます。
 * **デフォルト**: false
 * **導入バージョン**: v3.4
+
+### enable_parallel_merge
+
+* **説明**: ソートの Parallel Merge を有効にするかどうか。この機能を有効にすると、ソートのマージフェーズでマージ操作に複数のスレッドが使用されます。
+* **デフォルト**: true
+* **導入バージョン**: v3.3
+
+### enable_per_bucket_optimize
+
+* **説明**: バケット化計算を有効化するかどうか。この機能を有効にすると、第 1 段階の集計をバケット順に計算でき、メモリ使用量を削減できます。
+* **デフォルト**: true
+* **導入バージョン**: v3.0
 
 ### metadata_collect_query_timeout
 
@@ -699,7 +748,7 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 
 * **デフォルト**: true
 * **タイプ**: Boolean
-* **説明**: クエリトリガー ANALYZE タスクを有効にするかどうか。
+* **説明**: 外部テーブルに対してクエリトリガー ANALYZE タスクを有効化するかどうか。
 * **導入バージョン**: v3.4.0
 
 ### event_scheduler
@@ -746,6 +795,18 @@ MySQL クライアント互換性のために使用されます。実際の用�
 * **単位**: 文字
 * **データ型**: Long
 
+### group_execution_max_groups
+
+* **説明**: Group Execution で許可されるグループの最大数。分割の粒度を制限し、過剰なグループ数によるスケジューリングのオーバーヘッドを防ぐために使用されます。
+* **デフォルト**: 128
+* **導入バージョン**: v3.3
+
+### group_execution_min_scan_rows
+
+* **説明**: Group Execution におけるグループごとの最小処理行数。
+* **デフォルト**: 5000000
+* **導入バージョン**: v3.3
+
 ### hash_join_push_down_right_table
 
 * **説明**: ジョインクエリで右テーブルに対するフィルタ条件を使用して左テーブルのデータをフィルタリングできるかどうかを制御するために使用されます。これにより、クエリ中に処理する必要のあるデータ量を削減できます。
@@ -758,6 +819,12 @@ MySQL クライアント互換性のために使用されます。実際の用�
 ### interactive_timeout
 
 MySQL クライアント互換性のために使用されます。実際の用途はありません。
+
+### interpolate_passthrough
+
+* **説明**: 特定の演算子に対して local-exchange-passthrough を追加するかどうか。現在サポートされている演算子には streaming aggregates などがある。local-exchange を追加すると、データの偏りが計算に与える影響を軽減できるが、メモリ使用量がわずかに増加する。
+* **デフォルト**: true
+* **導入バージョン**: v3.2
 
 ### io_tasks_per_scan_operator
 
@@ -824,16 +891,6 @@ MySQL クライアント互換性のために使用されます。実際の用�
   * `true` (デフォルト)：データレイクのクエリで低基数最適化を有効にします。
   * `false`：データレイクのクエリで低基数最適化を無効にします。
 * **導入バージョン**: v3.5.0
-
-<!--
-### always_collect_low_card_dict_on_lake
-
-* **デフォルト**: false
-* **データ型**: Boolean
-* **単位**: -
-* **説明**: 統計によって低基数情報を収集するかどうか。
-* **導入バージョン**: v3.5.0
--->
 
 ### materialized_view_rewrite_mode (v3.2 以降)
 
@@ -904,6 +961,15 @@ MySQL クライアント互換性のために使用されます。実際の用�
 
 スキャンインスタンスの数は、上位レベルの他の実行ノード（集計ノードやジョインノードなど）の数を決定します。したがって、クエリプラン実行全体の並行性を高めます。この変数を変更することで効率を向上させることができますが、値が大きいとマシンリソース（CPU、メモリ、ディスク IO など）が多く消費されます。
 
+### parallel_merge_late_materialization_mode
+
+* **説明**: ソートの Parallel Merge の遅延マテリアライゼーションモード。有効な値：
+  * `AUTO`
+  * `ALWAYS`
+  * `NEVER`
+* **デフォルト**: `AUTO`
+* **導入バージョン**: v3.3
+
 ### partial_update_mode
 
 * **説明**: 部分更新のモードを制御するために使用されます。有効な値:
@@ -918,14 +984,6 @@ MySQL クライアント互換性のために使用されます。実際の用�
 ### performance_schema (global)
 
 MySQL JDBC バージョン 8.0.16 以降との互換性のために使用されます。実際の用途はありません。
-
-### prefer_compute_node
-
-* **説明**: FEs がクエリ実行プランを CN ノードに配布するかどうかを指定します。有効な値:
-  * `true`: FEs がクエリ実行プランを CN ノードに配布することを示します。
-  * `false`: FEs がクエリ実行プランを CN ノードに配布しないことを示します。
-* **デフォルト**: false
-* **導入バージョン**: v2.4
 
 ### pipeline_dop
 
@@ -1181,16 +1239,6 @@ GROUP BY の最初のフェーズの事前集計モードを指定するため�
 
 MySQL クライアント互換性のために使用されます。実際の用途はありません。エイリアスは `transaction_isolation` です。
 
-### use_compute_nodes
-
-* **説明**: 使用できる CN ノードの最大数。この変数は `prefer_compute_node=true` の場合に有効です。有効な値：
-
-  * `-1`: すべての CN ノードが使用されることを示します。
-  * `0`: CN ノードが使用されないことを示します。
-* **デフォルト**: -1
-* **データ型**: Int
-* **導入バージョン**: v2.4
-
 ### use_v2_rollup
 
 クエリがセグメント v2 ストレージ形式のロールアップインデックスを使用してデータを取得するかどうかを制御するために使用されます。この変数は、セグメント v2 でオンラインになる際の検証に使用されます。他のケースでは推奨されません。
@@ -1261,3 +1309,5 @@ StarRocks のバージョン。変更できません。
 * **説明**: Spilling から小さなファイルに対する Compaction を有効にするかどうか。この機能を有効にすると、集約と並べ替え時のメモリ使用量を削減します。
 * **デフォルト**: true
 * **導入バージョン**: v3.4
+
+<VariableWarehouse />

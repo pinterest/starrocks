@@ -68,7 +68,7 @@ public:
 
         const ColumnType* column = down_cast<const ColumnType*>(columns[0]);
 
-        if constexpr (lt_is_string<LT>) {
+        if constexpr (lt_is_string_or_binary<LT>) {
             Slice s = column->get_slice(row_num);
             update_state(ctx, state, s.data, s.size);
         } else {
@@ -84,7 +84,8 @@ public:
         // init state if needed
         _init_if_needed(ctx, columns, state);
         const ColumnType* column = down_cast<const ColumnType*>(columns[0]);
-        if constexpr (lt_is_string<LT>) {
+        if constexpr (lt_is_string_or_binary<LT>) {
+            uint64_t value = 0;
             for (size_t i = frame_start; i < frame_end; ++i) {
                 Slice s = column->get_slice(i);
                 update_state(ctx, state, s.data, s.size);
@@ -159,7 +160,7 @@ public:
         for (size_t i = 0; i < chunk_size; ++i) {
             int64_t memory_usage = 0;
             DataSketchesHll hll{log_k, tgt_type, &memory_usage};
-            if constexpr (lt_is_string<LT>) {
+            if constexpr (lt_is_string_or_binary<LT>) {
                 Slice s = column->get_slice(i);
                 hll.update(s.data, s.size);
             } else {

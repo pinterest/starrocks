@@ -2,7 +2,7 @@
 displayed_sidebar: docs
 ---
 
-# cos_similarity_norm
+# cosine_similarity_norm
 
 
 
@@ -16,7 +16,7 @@ The similarity is between -1 and 1. Smaller angles between vectors indicate grea
 
 ## Syntax
 
-```Haskell
+```plaintext
 cosine_similarity_norm(a, b)
 ```
 

@@ -118,6 +118,30 @@ public class CatalogRecycleBinTest {
     }
 
     @Test
+    public void testSizeAccessorsEmpty() {
+        CatalogRecycleBin bin = new CatalogRecycleBin();
+        Assertions.assertEquals(0, bin.getRecyclePartitionNum());
+        Assertions.assertEquals(0, bin.getRecycleTableNum());
+        Assertions.assertEquals(0, bin.getRecycleDatabaseNum());
+    }
+
+    @Test
+    public void testSizeAccessorsPopulated() throws Exception {
+        CatalogRecycleBin bin = new CatalogRecycleBin();
+        List<Column> columns = Lists.newArrayList(new Column("k1", ScalarType.createVarcharType(10)));
+        Range<PartitionKey> range =
+                Range.range(PartitionKey.createPartitionKey(Lists.newArrayList(new PartitionValue("1")), columns),
+                        BoundType.CLOSED,
+                        PartitionKey.createPartitionKey(Lists.newArrayList(new PartitionValue("3")), columns),
+                        BoundType.CLOSED);
+        DataProperty dataProperty = new DataProperty(TStorageMedium.HDD);
+        Partition partition = new Partition(1L, 3L, "pt", new MaterializedIndex(), null);
+        bin.recyclePartition(new RecycleRangePartitionInfo(11L, 22L, partition, range, dataProperty, (short) 1, false, null));
+
+        Assertions.assertEquals(1, bin.getRecyclePartitionNum());
+    }
+
+    @Test
     public void testGetPartition() throws Exception {
         FakeEditLog fakeEditLog = new FakeEditLog();
 
@@ -377,21 +401,21 @@ public class CatalogRecycleBinTest {
 
         // no need to set enable erase later if there are a lot of time left
         long now = System.currentTimeMillis();
-        Assertions.assertTrue(recycleBin.ensureEraseLater(db.getId(), now));
+        Assertions.assertTrue(recycleBin.ensureEraseLater(db.getId(), db.getId(), now));
         Assertions.assertFalse(recycleBin.enableEraseLater.contains(db.getId()));
 
         // no need to set enable erase later if already exipre
         long moreThanTenMinutesLater = now + 620 * 1000L;
-        Assertions.assertFalse(recycleBin.ensureEraseLater(db.getId(), moreThanTenMinutesLater));
+        Assertions.assertFalse(recycleBin.ensureEraseLater(db.getId(), db.getId(), moreThanTenMinutesLater));
         Assertions.assertFalse(recycleBin.enableEraseLater.contains(db.getId()));
 
         // now we should set enable erase later because we are about to expire
         long moreThanNineMinutesLater = now + 550 * 1000L;
-        Assertions.assertTrue(recycleBin.ensureEraseLater(db.getId(), moreThanNineMinutesLater));
+        Assertions.assertTrue(recycleBin.ensureEraseLater(db.getId(), db.getId(), moreThanNineMinutesLater));
         Assertions.assertTrue(recycleBin.enableEraseLater.contains(db.getId()));
 
         // if already expired, we should return false but won't erase the flag
-        Assertions.assertFalse(recycleBin.ensureEraseLater(db.getId(), moreThanTenMinutesLater));
+        Assertions.assertFalse(recycleBin.ensureEraseLater(db.getId(), db.getId(), moreThanTenMinutesLater));
         Assertions.assertTrue(recycleBin.enableEraseLater.contains(db.getId()));
     }
 
@@ -458,11 +482,11 @@ public class CatalogRecycleBinTest {
 
         // 3. set recyle later, check if recycle now
         CatalogRecycleBin.LATE_RECYCLE_INTERVAL_SECONDS = 10;
-        Assertions.assertFalse(recycleBin.ensureEraseLater(db1.getId(), now));  // already erased
-        Assertions.assertTrue(recycleBin.ensureEraseLater(db2.getId(), now));
+        Assertions.assertFalse(recycleBin.ensureEraseLater(db1.getId(), db1.getId(), now));  // already erased
+        Assertions.assertTrue(recycleBin.ensureEraseLater(db2.getId(), db2.getId(), now));
         Assertions.assertEquals(0, recycleBin.enableEraseLater.size());
         recycleBin.idToRecycleTime.put(db2.getId(), expireFromNow + 1000);
-        Assertions.assertTrue(recycleBin.ensureEraseLater(db2.getId(), now));
+        Assertions.assertTrue(recycleBin.ensureEraseLater(db2.getId(), db2.getId(), now));
         Assertions.assertEquals(1, recycleBin.enableEraseLater.size());
         Assertions.assertTrue(recycleBin.enableEraseLater.contains(db2.getId()));
 
@@ -474,7 +498,7 @@ public class CatalogRecycleBinTest {
 
         // 5. will erase after expire time + latency time
         recycleBin.idToRecycleTime.put(db2.getId(), expireFromNow - 11000);
-        Assertions.assertFalse(recycleBin.ensureEraseLater(db2.getId(), now));
+        Assertions.assertFalse(recycleBin.ensureEraseLater(db2.getId(), db2.getId(), now));
         recycleBin.eraseDatabase(now);
         Assertions.assertNull(recycleBin.getDatabase(db2.getId()));
         Assertions.assertEquals(0, recycleBin.idToRecycleTime.size());
@@ -585,11 +609,11 @@ public class CatalogRecycleBinTest {
 
         // 3. set recyle later, check if recycle now
         CatalogRecycleBin.LATE_RECYCLE_INTERVAL_SECONDS = 10;
-        Assertions.assertFalse(recycleBin.ensureEraseLater(table1.getId(), now));  // already erased
-        Assertions.assertTrue(recycleBin.ensureEraseLater(table2.getId(), now));
+        Assertions.assertFalse(recycleBin.ensureEraseLater(dbId, table1.getId(), now));  // already erased
+        Assertions.assertTrue(recycleBin.ensureEraseLater(dbId, table2.getId(), now));
         Assertions.assertEquals(0, recycleBin.enableEraseLater.size());
         recycleBin.idToRecycleTime.put(table2.getId(), expireFromNow + 1000);
-        Assertions.assertTrue(recycleBin.ensureEraseLater(table2.getId(), now));
+        Assertions.assertTrue(recycleBin.ensureEraseLater(dbId, table2.getId(), now));
         Assertions.assertEquals(1, recycleBin.enableEraseLater.size());
         Assertions.assertTrue(recycleBin.enableEraseLater.contains(table2.getId()));
 
@@ -602,7 +626,7 @@ public class CatalogRecycleBinTest {
 
         // 5. will erase after expire time + latency time
         recycleBin.idToRecycleTime.put(table2.getId(), expireFromNow - 11000);
-        Assertions.assertFalse(recycleBin.ensureEraseLater(table2.getId(), now));
+        Assertions.assertFalse(recycleBin.ensureEraseLater(dbId, table2.getId(), now));
         recycleBin.eraseTable(now);
         waitPartitionClearFinished(recycleBin, table2.getId(), now);
         Assertions.assertNull(recycleBin.getTable(dbId, table2.getId()));
@@ -676,11 +700,11 @@ public class CatalogRecycleBinTest {
 
         // 3. set recyle later, check if recycle now
         CatalogRecycleBin.LATE_RECYCLE_INTERVAL_SECONDS = 10;
-        Assertions.assertFalse(recycleBin.ensureEraseLater(p1.getId(), now));  // already erased
-        Assertions.assertTrue(recycleBin.ensureEraseLater(p2.getId(), now));
+        Assertions.assertFalse(recycleBin.ensureEraseLater(dbId, p1.getId(), now));  // already erased
+        Assertions.assertTrue(recycleBin.ensureEraseLater(dbId, p2.getId(), now));
         Assertions.assertEquals(0, recycleBin.enableEraseLater.size());
         recycleBin.idToRecycleTime.put(p2.getId(), expireFromNow + 1000);
-        Assertions.assertTrue(recycleBin.ensureEraseLater(p2.getId(), now));
+        Assertions.assertTrue(recycleBin.ensureEraseLater(dbId, p2.getId(), now));
         Assertions.assertEquals(1, recycleBin.enableEraseLater.size());
         Assertions.assertTrue(recycleBin.enableEraseLater.contains(p2.getId()));
 
@@ -693,11 +717,262 @@ public class CatalogRecycleBinTest {
 
         // 5. will erase after expire time + latency time
         recycleBin.idToRecycleTime.put(p2.getId(), expireFromNow - 11000);
-        Assertions.assertFalse(recycleBin.ensureEraseLater(p2.getId(), now));
+        Assertions.assertFalse(recycleBin.ensureEraseLater(dbId, p2.getId(), now));
         recycleBin.erasePartition(now);
         waitPartitionClearFinished(recycleBin, p2.getId(), now);
         Assertions.assertEquals(recycleBin.getPartition(p2.getId()), null);
         Assertions.assertEquals(0, recycleBin.idToRecycleTime.size());
         Assertions.assertEquals(0, recycleBin.enableEraseLater.size());
+    }
+
+    @Test
+    public void testTimeExpiredWithRetentionPeriod(@Mocked GlobalStateMgr globalStateMgr, @Mocked EditLog editLog) {
+        ClusterSnapshotMgr clusterSnapshotMgr = new ClusterSnapshotMgr();
+        new Expectations() {
+            {
+                GlobalStateMgr.getCurrentState();
+                minTimes = 0;
+                result = globalStateMgr;
+
+                globalStateMgr.getClusterSnapshotMgr();
+                result = clusterSnapshotMgr;
+
+                globalStateMgr.getEditLog();
+                minTimes = 0;
+                result = editLog;
+
+                editLog.logErasePartition(anyLong);
+                minTimes = 0;
+            }
+        };
+
+        long dbId = 1;
+        long tableId = 2;
+        DataProperty dataProperty = new DataProperty(TStorageMedium.HDD);
+        CatalogRecycleBin recycleBin = new CatalogRecycleBin();
+
+        // Create non-recoverable partition with retention period = 7200 seconds (2 hours)
+        Partition p1 = new Partition(101, 102, "p1", null, null);
+        RecycleRangePartitionInfo info1 =
+                new RecycleRangePartitionInfo(dbId, tableId, p1, null, dataProperty, (short) 2, false, null);
+        info1.setRecoverable(false);
+        info1.setRetentionPeriod(7200);
+        recycleBin.recyclePartition(info1);
+
+        // Used to check that `catalog_trash_expire_second` will not take effect while retention period is set
+        long defaultTrashExpireSecond = Config.catalog_trash_expire_second;
+        Config.catalog_trash_expire_second = 3600; // default 1 hour
+        long now = System.currentTimeMillis();
+
+        // Case 1: should not expire after 1.5 hours (less than retention period)
+        long recycleTime1 = now - 5400 * 1000L; // 1.5 hours ago
+        recycleBin.idToRecycleTime.put(p1.getId(), recycleTime1);
+        recycleBin.erasePartition(now);
+        // time not expired
+        Assertions.assertNotNull(recycleBin.getPartition(p1.getId()));
+
+        // Case 2: should expire after 2.5 hours (exceeds retention period)
+        long recycleTime2 = now - 9000 * 1000L; // 2.5 hours ago
+        recycleBin.idToRecycleTime.put(p1.getId(), recycleTime2);
+        recycleBin.erasePartition(now);
+        waitPartitionClearFinished(recycleBin, p1.getId(), now);
+        Assertions.assertNull(recycleBin.getPartition(p1.getId()));
+
+        // reset default trash expire second
+        Config.catalog_trash_expire_second = defaultTrashExpireSecond;
+    }
+
+    @Test
+    public void testGetAdjustedRecycleTimestampWithRetentionPeriod() {
+        CatalogRecycleBin recycleBin = new CatalogRecycleBin();
+        long dbId = 1;
+        long tableId = 2;
+        DataProperty dataProperty = new DataProperty(TStorageMedium.HDD);
+
+        // Non-recoverable partition with retention period
+        Partition p1 = new Partition(201, 202, "p1", null, null);
+        RecycleRangePartitionInfo info1 =
+                new RecycleRangePartitionInfo(dbId, tableId, p1, null, dataProperty, (short) 2, false, null);
+        info1.setRecoverable(false);
+        info1.setRetentionPeriod(3600);
+        recycleBin.recyclePartition(info1);
+
+        // Non-recoverable partition without retention period
+        Partition p2 = new Partition(301, 302, "p2", null, null);
+        RecycleRangePartitionInfo info2 =
+                new RecycleRangePartitionInfo(dbId, tableId, p2, null, dataProperty, (short) 2, false, null);
+        info2.setRecoverable(false);
+        recycleBin.recyclePartition(info2);
+
+        // With retention period: should return original recycle timestamp
+        long adjustedTime1 = Deencapsulation.invoke(recycleBin, "getAdjustedRecycleTimestamp", dbId, p1.getId());
+        Assertions.assertEquals(recycleBin.idToRecycleTime.get(p1.getId()), adjustedTime1);
+
+        // Without retention period: should return 0 for non-recoverable partition
+        long adjustedTime2 = Deencapsulation.invoke(recycleBin, "getAdjustedRecycleTimestamp", dbId, p2.getId());
+        Assertions.assertEquals(0, adjustedTime2);
+    }
+
+    @Test
+    public void testGetAdjustedRecycleTimestampUsesDbIdForTableLookup() {
+        CatalogRecycleBin recycleBin = new CatalogRecycleBin();
+        long dbId = 1L;
+        long otherDbId = 2L;
+        Table table = new Table(101L, "tbl", Table.TableType.VIEW, null);
+        recycleBin.recycleTable(dbId, table, false);
+
+        long adjustedTime = Deencapsulation.invoke(
+                recycleBin, "getAdjustedRecycleTimestamp", dbId, table.getId());
+        Assertions.assertEquals(0, adjustedTime);
+
+        long adjustedTimeWithOtherDb = Deencapsulation.invoke(
+                recycleBin, "getAdjustedRecycleTimestamp", otherDbId, table.getId());
+        Assertions.assertEquals(recycleBin.idToRecycleTime.get(table.getId()), adjustedTimeWithOtherDb);
+    }
+
+    /**
+     * Regression test for the bug where disableRecoverPartitionWithSameName() would unconditionally
+     * reset idToRecycleTime for already-non-recoverable partitions with retention periods, causing
+     * them to become permanently stuck in the recycle bin.
+     *
+     * Scenario: Multiple non-recoverable partitions with the same name and a retention period are
+     * recycled at intervals shorter than the retention period. The old implementation would reset
+     * the recycle time of an already-non-recoverable partition each time a new same-name partition
+     * was added, effectively restarting the retention clock and preventing erasure.
+     */
+    @Test
+    public void testDisableRecoverPartitionWithSameNameNoClockResetForNonRecoverable(
+            @Mocked GlobalStateMgr globalStateMgr, @Mocked EditLog editLog) {
+        ClusterSnapshotMgr clusterSnapshotMgr = new ClusterSnapshotMgr();
+        new Expectations() {
+            {
+                GlobalStateMgr.getCurrentState();
+                minTimes = 0;
+                result = globalStateMgr;
+
+                globalStateMgr.getClusterSnapshotMgr();
+                result = clusterSnapshotMgr;
+
+                globalStateMgr.getEditLog();
+                minTimes = 0;
+                result = editLog;
+
+                editLog.logErasePartition(anyLong);
+                minTimes = 0;
+            }
+        };
+        long dbId = 1;
+        long tableId = 2;
+        long retentionPeriodSec = 1800; // 30 minutes
+        DataProperty dataProperty = new DataProperty(TStorageMedium.HDD);
+        CatalogRecycleBin recycleBin = new CatalogRecycleBin();
+
+        // Step 1: Recycle partition p1 (non-recoverable, with retention period)
+        MaterializedIndex baseIndex1 = new MaterializedIndex(100, MaterializedIndex.IndexState.NORMAL);
+        Partition p1 = new Partition(1001, 1002, "CALLS_INFO_EVENTS_ONL", baseIndex1, null);
+        RecycleRangePartitionInfo info1 =
+                new RecycleRangePartitionInfo(dbId, tableId, p1, null, dataProperty, (short) 2, false, null);
+        info1.setRecoverable(false);
+        info1.setRetentionPeriod(retentionPeriodSec);
+        recycleBin.recyclePartition(info1);
+
+        // Step 2: Simulate p1 sitting in the recycle bin for a while, then manually push its
+        // recycle time back so it would be eligible for erasure after the retention period.
+        // In the production scenario, this partition had been in the bin for 17+ hours.
+        long simulatedOldRecycleTime = System.currentTimeMillis() - (retentionPeriodSec + 600) * 1000L;
+        recycleBin.idToRecycleTime.put(p1.getId(), simulatedOldRecycleTime);
+
+        // Step 3: Recycle a new partition p2 with the SAME name.
+        // This triggers disableRecoverPartitionWithSameName().
+        // Bug: the old code would reset p1's idToRecycleTime to now, restarting its 30-min clock.
+        // Fix: p1 is already non-recoverable, so its recycle time should NOT be reset.
+        MaterializedIndex baseIndex2 = new MaterializedIndex(101, MaterializedIndex.IndexState.NORMAL);
+        Partition p2 = new Partition(2001, 2002, "CALLS_INFO_EVENTS_ONL", baseIndex2, null);
+        RecycleRangePartitionInfo info2 =
+                new RecycleRangePartitionInfo(dbId, tableId, p2, null, dataProperty, (short) 2, false, null);
+        info2.setRecoverable(false);
+        info2.setRetentionPeriod(retentionPeriodSec);
+        recycleBin.recyclePartition(info2);
+
+        // Verify: p1's recycle time should NOT have been reset to current time
+        long p1RecycleTimeAfter = recycleBin.idToRecycleTime.get(p1.getId());
+        Assertions.assertEquals(simulatedOldRecycleTime, p1RecycleTimeAfter,
+                "Recycle time of already-non-recoverable partition should not be reset");
+
+        // Verify: p1 is still non-recoverable
+        RecyclePartitionInfo p1Info = recycleBin.getRecyclePartitionInfo(p1.getId());
+        Assertions.assertFalse(p1Info.isRecoverable());
+
+        // Verify: p1 should be erasable now (its retention period has long expired)
+        long now = System.currentTimeMillis();
+        recycleBin.erasePartition(now);
+        waitPartitionClearFinished(recycleBin, p1.getId(), now);
+        Assertions.assertNull(recycleBin.getPartition(p1.getId()),
+                "Partition p1 should have been erased since its retention period expired");
+
+        // Verify: p2 should still be in the recycle bin (it was just added)
+        Assertions.assertNotNull(
+                recycleBin.getPartition(p2.getId()), "Partition p2 should still be in the recycle bin");
+    }
+
+    /**
+     * Test that disableRecoverPartitionWithSameName processes ALL matching partitions,
+     * not just the first one found (removed the `break` statement).
+     */
+    @Test
+    public void testDisableRecoverPartitionWithSameNameProcessesAllMatches() {
+        long dbId = 1;
+        long tableId = 2;
+        DataProperty dataProperty = new DataProperty(TStorageMedium.HDD);
+        CatalogRecycleBin recycleBin = new CatalogRecycleBin();
+
+        // Add two recoverable partitions with the same name
+        MaterializedIndex baseIndex1 = new MaterializedIndex(101, MaterializedIndex.IndexState.NORMAL);
+        Partition p1 = new Partition(3001, 3002, "same_name", baseIndex1, null);
+        RecycleRangePartitionInfo info1 =
+                new RecycleRangePartitionInfo(dbId, tableId, p1, null, dataProperty, (short) 2, false, null);
+        info1.setRecoverable(true);
+        recycleBin.recyclePartition(info1);
+
+        MaterializedIndex baseIndex2 = new MaterializedIndex(102, MaterializedIndex.IndexState.NORMAL);
+        Partition p2 = new Partition(4001, 4002, "same_name", baseIndex2, null);
+        RecycleRangePartitionInfo info2 =
+                new RecycleRangePartitionInfo(dbId, tableId, p2, null, dataProperty, (short) 2, false, null);
+        info2.setRecoverable(true);
+        // Note: recycling p2 will call disableRecoverPartitionWithSameName which marks p1 non-recoverable
+        recycleBin.recyclePartition(info2);
+
+        // p1 should now be non-recoverable (disabled by p2's recycle)
+        RecyclePartitionInfo p1Info = recycleBin.getRecyclePartitionInfo(p1.getId());
+        Assertions.assertFalse(
+                p1Info.isRecoverable(), "p1 should be marked non-recoverable after p2 with same name was recycled");
+
+        // Now add a third partition p3 with the same name.
+        // With the fix (no break), BOTH p1 and p2 should be processed.
+        // p1 is already non-recoverable — its recycle time should NOT be reset.
+        // p2 is still recoverable — it should be marked non-recoverable.
+        long p1RecycleTimeBefore = recycleBin.idToRecycleTime.get(p1.getId());
+
+        MaterializedIndex baseIndex3 = new MaterializedIndex(103, MaterializedIndex.IndexState.NORMAL);
+        Partition p3 = new Partition(5001, 5002, "same_name", baseIndex3, null);
+        RecycleRangePartitionInfo info3 =
+                new RecycleRangePartitionInfo(dbId, tableId, p3, null, dataProperty, (short) 2, false, null);
+        info3.setRecoverable(true);
+        recycleBin.recyclePartition(info3);
+
+        // p1: already non-recoverable, recycle time should NOT be changed
+        RecyclePartitionInfo p1InfoAfter = recycleBin.getRecyclePartitionInfo(p1.getId());
+        Assertions.assertFalse(p1InfoAfter.isRecoverable());
+        Assertions.assertEquals(p1RecycleTimeBefore, recycleBin.idToRecycleTime.get(p1.getId()),
+                "p1's recycle time should not change since it was already non-recoverable");
+
+        // p2: was recoverable, should now be non-recoverable (processed because no break)
+        RecyclePartitionInfo p2Info = recycleBin.getRecyclePartitionInfo(p2.getId());
+        Assertions.assertFalse(p2Info.isRecoverable(),
+                "p2 should be marked non-recoverable — all matches should be processed, not just the first");
+
+        // p3: just added, should be recoverable
+        RecyclePartitionInfo p3Info = recycleBin.getRecyclePartitionInfo(p3.getId());
+        Assertions.assertTrue(p3Info.isRecoverable(), "p3 is the newly added partition and should remain recoverable");
     }
 }

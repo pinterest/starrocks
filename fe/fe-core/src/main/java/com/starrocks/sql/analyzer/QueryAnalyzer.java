@@ -20,6 +20,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
+import com.starrocks.analysis.AnalyticExpr;
 import com.starrocks.analysis.BinaryPredicate;
 import com.starrocks.analysis.BinaryType;
 import com.starrocks.analysis.BoolLiteral;
@@ -293,7 +294,19 @@ public class QueryAnalyzer {
     }
 
     private class Visitor implements AstVisitor<Scope, Scope> {
+        // Fallback for cyclic view detection when there is no session; the shared path lives on the
+        // session (see viewExpansionStack()) so it survives the fresh QueryAnalyzer that each
+        // scalar/IN/EXISTS subquery spawns.
+        private final Set<String> localViewExpansionStack = new HashSet<>();
+
         public Visitor() {
+        }
+
+        // Stable keys of the views currently being expanded on the resolution path. Shared via the
+        // session so a cycle routed through a subquery (which gets its own QueryAnalyzer/Visitor) is
+        // still observed; only when session is null do we fall back to the per-Visitor set.
+        private Set<String> viewExpansionStack() {
+            return session != null ? session.getViewExpansionPath() : localViewExpansionStack;
         }
 
         public Scope process(ParseNode node, Scope scope) {
@@ -579,20 +592,7 @@ public class QueryAnalyzer {
                     QueryStatement queryStatement = view.getQueryStatement();
                     ViewRelation viewRelation = new ViewRelation(tableName, view, queryStatement);
 
-                    // If tableRelation is an object that needs to be rewritten by policy,
-                    // then when it is changed to ViewRelation, both the view and the table
-                    // after the view is parsed also need to inherit this rewriting logic.
-                    if (tableRelation.isNeedRewrittenByPolicy()) {
-                        viewRelation.setNeedRewrittenByPolicy(true);
-
-                        new AstTraverser<Void, Void>() {
-                            @Override
-                            public Void visitRelation(Relation relation, Void context) {
-                                relation.setNeedRewrittenByPolicy(true);
-                                return null;
-                            }
-                        }.visit(queryStatement);
-                    }
+                    inheritPolicyRewriteFlag(tableRelation, viewRelation, queryStatement);
                     viewRelation.setAlias(tableRelation.getAlias());
 
                     r = viewRelation;
@@ -603,6 +603,7 @@ public class QueryAnalyzer {
                             connectorView.getType());
                     view.setInlineViewDefWithSqlMode(connectorView.getInlineViewDef(), 0);
                     ViewRelation viewRelation = new ViewRelation(tableName, view, queryStatement);
+                    inheritPolicyRewriteFlag(tableRelation, viewRelation, queryStatement);
                     viewRelation.setAlias(tableRelation.getAlias());
 
                     r = viewRelation;
@@ -648,6 +649,25 @@ public class QueryAnalyzer {
                 }
                 return relation;
             }
+        }
+
+        // If tableRelation is an object that needs to be rewritten by policy,
+        // then when it is changed to ViewRelation, both the view and the table
+        // after the view is parsed also need to inherit this rewriting logic.
+        private void inheritPolicyRewriteFlag(TableRelation tableRelation, ViewRelation viewRelation,
+                                              QueryStatement queryStatement) {
+            if (!tableRelation.isNeedRewrittenByPolicy()) {
+                return;
+            }
+
+            viewRelation.setNeedRewrittenByPolicy(true);
+            new AstTraverser<Void, Void>() {
+                @Override
+                public Void visitRelation(Relation relation, Void context) {
+                    relation.setNeedRewrittenByPolicy(true);
+                    return null;
+                }
+            }.visit(queryStatement);
         }
 
         // convert FileTableFunctionRelation to ValuesRelation if only list files
@@ -821,6 +841,11 @@ public class QueryAnalyzer {
 
         @Override
         public Scope visitJoin(JoinRelation join, Scope parentScope) {
+            if (join.getLeft() instanceof TableFunctionRelation) {
+                throw unsupportedException("Table function cannot appear on the left side of a join. " +
+                        "Place it on the right side (optionally with LATERAL) or wrap it with TABLE(...).");
+            }
+
             Scope leftScope = process(join.getLeft(), parentScope);
             Scope rightScope;
             if (join.getRight() instanceof TableFunctionRelation || join.isLateral()) {
@@ -862,7 +887,7 @@ public class QueryAnalyzer {
             }
 
             if (!join.getJoinHint().isEmpty()) {
-                analyzeJoinHints(join);
+                analyzeJoinHints(join, leftScope, rightScope);
             }
 
             if (joinEqual != null) {
@@ -871,8 +896,10 @@ public class QueryAnalyzer {
                  * To ensure the OnPredicate in semi/anti is correct, the relation needs to be re-assembled here
                  * with left child and right child relationFields
                  */
-                analyzeExpression(joinEqual, new AnalyzeState(), new Scope(RelationId.of(join),
-                        leftScope.getRelationFields().joinWith(rightScope.getRelationFields())));
+                Scope joinScope = new Scope(RelationId.of(join),
+                        leftScope.getRelationFields().joinWith(rightScope.getRelationFields()));
+                joinScope.setParent(parentScope);
+                analyzeExpression(joinEqual, new AnalyzeState(), joinScope);
 
                 AnalyzerUtils.verifyNoAggregateFunctions(joinEqual, "JOIN");
                 AnalyzerUtils.verifyNoWindowFunctions(joinEqual, "JOIN");
@@ -919,6 +946,7 @@ public class QueryAnalyzer {
                 scope = new Scope(RelationId.of(join),
                         leftScope.getRelationFields().joinWith(rightScope.getRelationFields()));
             }
+            scope.setParent(parentScope);
             join.setScope(scope);
 
             GeneratedColumnExprMappingCollector collector = new GeneratedColumnExprMappingCollector();
@@ -958,7 +986,7 @@ public class QueryAnalyzer {
             return joinEqual;
         }
 
-        private void analyzeJoinHints(JoinRelation join) {
+        private void analyzeJoinHints(JoinRelation join, Scope leftScope, Scope rightScope) {
             if (JoinOperator.HINT_BROADCAST.equals(join.getJoinHint())) {
                 if (join.getJoinOp() == JoinOperator.RIGHT_OUTER_JOIN
                         || join.getJoinOp() == JoinOperator.FULL_OUTER_JOIN
@@ -988,7 +1016,9 @@ public class QueryAnalyzer {
                     if (!(join.getSkewColumn() instanceof SlotRef)) {
                         throw new SemanticException("Skew join column must be a column reference");
                     }
-                    analyzeExpression(join.getSkewColumn(), new AnalyzeState(), join.getLeft().getScope());
+                    Scope joinScope = new Scope(RelationId.of(join),
+                            leftScope.getRelationFields().joinWith(rightScope.getRelationFields()));
+                    analyzeExpression(join.getSkewColumn(), new AnalyzeState(), joinScope);
                 } else {
                     throw new SemanticException("Skew join column must be specified");
                 }
@@ -1081,6 +1111,14 @@ public class QueryAnalyzer {
 
         @Override
         public Scope visitView(ViewRelation node, Scope scope) {
+            // Views have no CREATE-time cycle check (ALTER VIEW can close a cycle), so guard
+            // here to avoid unbounded recursion -> StackOverflowError during analysis.
+            String viewKey = viewExpansionKey(node);
+            Set<String> viewExpansionStack = viewExpansionStack();
+            if (!viewExpansionStack.add(viewKey)) {
+                throw new CyclicViewException(
+                        "View " + node.getName() + " contains a cycle in its definition");
+            }
             boolean isRelationAliasCaseInSensitive = false;
             if (ConnectContext.get() != null) {
                 isRelationAliasCaseInSensitive = ConnectContext.get().isRelationAliasCaseInsensitive();
@@ -1092,10 +1130,15 @@ public class QueryAnalyzer {
             Scope queryOutputScope;
             try {
                 queryOutputScope = process(node.getQueryStatement(), scope);
+            } catch (CyclicViewException e) {
+                // Let the cycle error surface as-is; re-wrapping it at every enclosing view would
+                // bury the real reason behind a misleading "references invalid table(s)" prefix.
+                throw e;
             } catch (SemanticException e) {
                 throw new SemanticException("View " + node.getName() + " references invalid table(s) or column(s) or " +
                         "function(s) or definer/invoker of view lack rights to use them: " + e.getMessage(), e);
             } finally {
+                viewExpansionStack.remove(viewKey);
                 if (ConnectContext.get() != null && node.getView().isHiveView()) {
                     ConnectContext.get().setRelationAliasCaseInSensitive(isRelationAliasCaseInSensitive);
                 }
@@ -1115,7 +1158,7 @@ public class QueryAnalyzer {
                 // view created in previous use originField.getOriginExpression().type as column
                 // types in its schema, it is incorrect, so use originField.type instead.
                 Field field = new Field(column.getName(), originField.getType(), node.getResolveTableName(),
-                        originField.getOriginExpression());
+                        originField.getOriginExpression(), true, originField.isNullable());
                 fields.add(field);
             }
 
@@ -1131,6 +1174,21 @@ public class QueryAnalyzer {
             collector.process(node, viewScope);
 
             return viewScope;
+        }
+
+        // Returns a key that is stable across re-resolutions of the same logical view, for cycle
+        // detection. Internal (olap) views carry a persistent catalog id, so the id is used.
+        // Connector views (hive/iceberg/paimon) are rebuilt with a freshly generated id on every
+        // metadata lookup (see IcebergApiConverter.toView), so their id changes on each expansion
+        // and cannot detect re-entry; their fully-qualified name is stable instead, because
+        // connector view bodies qualify their table references (ConnectorView.formatRelations).
+        private String viewExpansionKey(ViewRelation node) {
+            View view = node.getView();
+            if (view.isOlapView()) {
+                return "id:" + view.getId();
+            }
+            TableName name = node.getName();
+            return "name:" + (name == null ? view.getName() : name.toString());
         }
 
         @Override
@@ -1692,6 +1750,8 @@ public class QueryAnalyzer {
         private final LinkedList<String> resolvingAlias = new LinkedList<>();
         private final Scope sourceScope;
         private final ConnectContext session;
+        // Track whether we're currently inside a FunctionCallExpr or AnalyticExpr to detect nested aggregation/analytic
+        private boolean insideAggregateOrAnalyticFunction = false;
 
         public RewriteAliasVisitor(Scope sourceScope, ConnectContext session) {
             this.sourceScope = sourceScope;
@@ -1704,6 +1764,28 @@ public class QueryAnalyzer {
                 expr.setChild(i, visit(expr.getChild(i)));
             }
             return expr;
+        }
+
+        @Override
+        public Expr visitFunctionCall(FunctionCallExpr funcCall, Void context) {
+            // Track that we're inside a function call
+            insideAggregateOrAnalyticFunction |= Expr.isAggregateFunction(funcCall.getFnName().getFunction());
+            // Visit children
+            for (int i = 0; i < funcCall.getChildren().size(); ++i) {
+                funcCall.setChild(i, visit(funcCall.getChild(i)));
+            }
+            return funcCall;
+        }
+
+        @Override
+        public Expr visitAnalyticExpr(AnalyticExpr analyticExpr, Void context) {
+            // Track that we're inside an analytic expression
+            insideAggregateOrAnalyticFunction = true;
+            // Visit children
+            for (int i = 0; i < analyticExpr.getChildren().size(); ++i) {
+                analyticExpr.setChild(i, visit(analyticExpr.getChild(i)));
+            }
+            return analyticExpr;
         }
 
         @Override
@@ -1731,6 +1813,26 @@ public class QueryAnalyzer {
             if (sourceScope.tryResolveField(slotRef).isPresent() &&
                     !session.getSessionVariable().getEnableGroupbyUseOutputAlias()) {
                 return slotRef;
+            }
+            // If the alias matches the source column name and the alias expression is an aggregation/analytic function,
+            // and we're inside another function call or analytic expression, use the source column
+            // directly instead of the aggregation/analytic expression to avoid nested aggregation/analytic.
+            // For example: sum(input_count) as input_count, then sum(case when ... then input_count else 0 end)
+            // should use the source column input_count, not sum(input_count)
+            // Similarly: sum(input_count) over() as input_count, then sum(case when ... then input_count else 0 end) over()
+            // should use the source column input_count, not sum(input_count) over()
+            if (sourceScope.tryResolveField(slotRef).isPresent() && (insideAggregateOrAnalyticFunction)) {
+                // Check if alias expression is an AnalyticExpr
+                if (e instanceof AnalyticExpr) {
+                    return slotRef;
+                }
+                // Check if alias expression is a FunctionCallExpr that is aggregate or analytic
+                if (e instanceof FunctionCallExpr) {
+                    FunctionCallExpr funcCall = (FunctionCallExpr) e;
+                    if (Expr.isAggregateFunction(funcCall.getFnName().getFunction())) {
+                        return slotRef;
+                    }
+                }
             }
             // Referring to a duplicated alias is ambiguous
             if (aliasesMaybeAmbiguous.contains(ref)) {
@@ -1774,6 +1876,7 @@ public class QueryAnalyzer {
                 return null;
             }
             for (SelectListItem item : selectRelation.getSelectList().getItems()) {
+                insideAggregateOrAnalyticFunction = false;
                 if (item.getExpr() == null) {
                     continue;
                 }

@@ -54,10 +54,19 @@ public class DeltaLakeScanNode extends ScanNode {
     private CloudConfiguration cloudConfiguration = null;
     private DeltaConnectorScanRangeSource scanRangeSource = null;
     private int selectedPartitionCount = -1;
+    private final ScalarOperator predicate;
+    private final List<String> fieldNames;
+    private final PartitionIdGenerator partitionIdGenerator;
+    private boolean enableIncrementalScanRanges = false;
 
-    public DeltaLakeScanNode(PlanNodeId id, TupleDescriptor desc, String planNodeName) {
+    public DeltaLakeScanNode(PlanNodeId id, TupleDescriptor desc, String planNodeName,
+                             ScalarOperator predicate, List<String> fieldNames,
+                             PartitionIdGenerator partitionIdGenerator) {
         super(id, desc, planNodeName);
         deltaLakeTable = (DeltaLakeTable) desc.getTable();
+        this.predicate = predicate;
+        this.fieldNames = fieldNames;
+        this.partitionIdGenerator = partitionIdGenerator;
         setupCloudCredential();
     }
 
@@ -103,8 +112,20 @@ public class DeltaLakeScanNode extends ScanNode {
         return scanRangeSource.hasMoreOutput();
     }
 
-    public void setupScanRangeSource(ScalarOperator predicate, List<String> fieldNames, boolean enableIncrementalScanRanges)
-            throws StarRocksException {
+    @Override
+    public void clear() {
+        try {
+            if (scanRangeSource != null) {
+                scanRangeSource.close();
+            }
+        } catch (Exception e) {
+            LOG.warn("close DeltaLake scanRangeSource failed", e);
+        }
+        scanRangeSource = null;
+    }
+
+    public void setupScanRangeSource(boolean enableIncrementalScanRanges) throws StarRocksException {
+        this.enableIncrementalScanRanges = enableIncrementalScanRanges;
         SnapshotImpl snapshot = (SnapshotImpl) deltaLakeTable.getDeltaSnapshot();
         DeltaUtils.checkProtocolAndMetadata(snapshot.getProtocol(), snapshot.getMetadata());
         Engine engine = deltaLakeTable.getDeltaEngine();
@@ -120,7 +141,7 @@ public class DeltaLakeScanNode extends ScanNode {
             remoteFileInfoSource = new RemoteFileInfoDefaultSource(
                     GlobalStateMgr.getCurrentState().getMetadataMgr().getRemoteFiles(deltaLakeTable, params));
         }
-        scanRangeSource = new DeltaConnectorScanRangeSource(deltaLakeTable, remoteFileInfoSource);
+        scanRangeSource = new DeltaConnectorScanRangeSource(deltaLakeTable, remoteFileInfoSource, partitionIdGenerator);
     }
 
     @Override
@@ -148,6 +169,9 @@ public class DeltaLakeScanNode extends ScanNode {
             output.append(prefix).append("MIN/MAX PREDICATES: ").append(
                     getExplainString(scanNodePredicates.getMinMaxConjuncts())).append("\n");
         }
+        output.append(prefix).append(String.format("TABLE VERSION: %s",
+                deltaLakeTable.getDeltaSnapshot().getVersion(deltaLakeTable.getDeltaEngine())));
+        output.append("\n");
 
         output.append(prefix).append(String.format("cardinality=%s", cardinality));
         output.append("\n");
@@ -207,6 +231,16 @@ public class DeltaLakeScanNode extends ScanNode {
         HdfsScanNode.setMinMaxConjunctsToThrift(tHdfsScanNode, this, this.getScanNodePredicates());
         HdfsScanNode.setPartitionConjunctsToThrift(tHdfsScanNode, this, this.getScanNodePredicates());
         HdfsScanNode.setDataCacheOptionsToThrift(tHdfsScanNode, dataCacheOptions);
+    }
+
+    @Override
+    public void prepareRetry() {
+        clear();
+        try {
+            setupScanRangeSource(enableIncrementalScanRanges);
+        } catch (StarRocksException e) {
+            throw new RuntimeException("Failed to reset DeltaLakeScanNode for retry", e);
+        }
     }
 
     @Override

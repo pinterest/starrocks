@@ -19,6 +19,7 @@
 
 #include "column/vectorized_fwd.h"
 #include "runtime/descriptors.h"
+#include "storage/delta_column_group.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/segment.h"
 
@@ -32,6 +33,7 @@ namespace starrocks {
 
 class ColumnIterator;
 class SegmentMetaCollecter;
+class DeltaColumnGroupLoader;
 
 // Params for MetaReader
 // mainly include tablet
@@ -106,11 +108,23 @@ static const std::string META_DICT_MERGE = "dict_merge";
 static const std::string META_FLAT_JSON_META = "flat_json_meta";
 static const std::string META_COUNT_COL = "count";
 
+class SegmentMetaCollectOptions {
+public:
+    bool is_primary_keys = false;
+    uint64_t tablet_id = 0;
+    uint32_t segment_id = 0;
+    int64_t version = 0;
+    // used for primary key tablet to get delta column group
+    std::shared_ptr<DeltaColumnGroupLoader> dcg_loader;
+    uint32_t pk_rowsetid = 0; // for pk table
+    RowsetId rowsetid;        // for non-pk table
+};
+
 class SegmentMetaCollecter {
 public:
     SegmentMetaCollecter(SegmentSharedPtr segment);
     ~SegmentMetaCollecter();
-    Status init(const SegmentMetaCollecterParams* params);
+    Status init(const SegmentMetaCollecterParams* params, const SegmentMetaCollectOptions& options);
     Status open();
     Status collect(std::vector<Column*>* dsts);
 
@@ -124,19 +138,36 @@ public:
 private:
     Status _init_return_column_iterators();
     Status _collect(const std::string& name, ColumnId cid, Column* column, LogicalType type);
+    StatusOr<const TabletColumn*> _get_tablet_column(ColumnId cid) const;
+    StatusOr<ColumnReader*> _get_column_reader(ColumnId cid) const;
+    bool _is_missing_default_column(const TabletColumn& column) const;
     Status _collect_dict(ColumnId cid, Column* column, LogicalType type);
+    Status _collect_dict_for_flatjson(ColumnId cid, Column* column);
+    Status _collect_dict_for_column(ColumnIterator* column_iter, ColumnId cid, Column* column);
     Status _collect_max(ColumnId cid, Column* column, LogicalType type);
     Status _collect_min(ColumnId cid, Column* column, LogicalType type);
     Status _collect_count(ColumnId cid, Column* column, LogicalType type);
     Status _collect_rows(Column* column, LogicalType type);
     Status _collect_flat_json(ColumnId cid, Column* column);
+    Status _append_default_column_value(ColumnId cid, Column* column);
+    Status _collect_count_for_default_column(ColumnId cid, Column* column);
     template <bool is_max>
     Status __collect_max_or_min(ColumnId cid, Column* column, LogicalType type);
+    StatusOr<SegmentSharedPtr> _get_dcg_segment(uint32_t ucid);
+    StatusOr<std::unique_ptr<ColumnIterator>> _new_dcg_column_iterator(const TabletColumn& column,
+                                                                       std::string* filename,
+                                                                       FileEncryptionInfo* encryption_info,
+                                                                       ColumnAccessPath* path);
     SegmentSharedPtr _segment;
     std::vector<std::unique_ptr<ColumnIterator>> _column_iterators;
+    std::vector<bool> _is_default_value_column_by_cid;
     const SegmentMetaCollecterParams* _params = nullptr;
     std::unique_ptr<RandomAccessFile> _read_file;
     OlapReaderStatistics _stats;
+    std::unordered_map<std::string, SegmentSharedPtr> _dcg_segments;
+    std::unordered_map<ColumnId, std::unique_ptr<RandomAccessFile>> _column_files;
+    // For delta column group
+    DeltaColumnGroupList _dcgs;
 };
 
 } // namespace starrocks

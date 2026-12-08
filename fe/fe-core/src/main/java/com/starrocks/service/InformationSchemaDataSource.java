@@ -27,6 +27,7 @@ import com.starrocks.catalog.DataProperty;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DistributionInfo;
 import com.starrocks.catalog.InternalCatalog;
+import com.starrocks.catalog.JDBCTable;
 import com.starrocks.catalog.KeysType;
 import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.MaterializedView;
@@ -232,6 +233,19 @@ public class InformationSchemaDataSource {
 
         AuthDbRequestResult result = getAuthDbRequestResult(request.getAuth_info());
 
+        // WHERE table_schema='...' predicate is already pushed down via auth_info.pattern
+        // (set by the BE schema scanner from _param->db) and applied in getAuthDbRequestResult,
+        // so result.authorizedDbs is pre-filtered. Only the table_name predicate needs handling here.
+        PatternMatcher tableMatcher = null;
+        if (request.isSetTable_name()) {
+            try {
+                tableMatcher = PatternMatcher.createMysqlPattern(request.getTable_name(),
+                        CaseSensibility.TABLE.getCaseSensibility());
+            } catch (SemanticException e) {
+                throw new TException("Pattern is in bad format: " + request.getTable_name());
+            }
+        }
+
         for (String dbName : result.authorizedDbs) {
             Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbName);
             if (db != null) {
@@ -240,6 +254,10 @@ public class InformationSchemaDataSource {
                 try {
                     List<Table> allTables = GlobalStateMgr.getCurrentState().getLocalMetastore().getTables(db.getId());
                     for (Table table : allTables) {
+                        if (tableMatcher != null && !tableMatcher.match(table.getName())) {
+                            continue;
+                        }
+
                         try {
                             ConnectContext context = new ConnectContext();
                             context.setCurrentUserIdentity(result.currentUser);
@@ -353,7 +371,7 @@ public class InformationSchemaDataSource {
             public String dbName;
             public long dbId;
             public Table table;
-        };
+        }
         long startTableIdOffset = request.isSetStart_table_id_offset() ? request.getStart_table_id_offset() : 0;
         TreeSet<Element> sortedElements = new TreeSet<>(Comparator.comparing(Element::getTableId));
         for (String dbName : result.authorizedDbs) {
@@ -447,8 +465,10 @@ public class InformationSchemaDataSource {
         DistributionInfo distributionInfo = partition.getDistributionInfo();
         // DISTRIBUTION_KEY
         partitionMetaInfo.setDistribution_key(PartitionsProcDir.distributionKeyAsString(table, distributionInfo));
-        // BUCKETS
-        partitionMetaInfo.setBuckets(distributionInfo.getBucketNum());
+        // BUCKETS: each physical partition can carry its own bucket count (e.g. ADD PHYSICAL PARTITION),
+        // so prefer the per-physical value and fall back to the table-level distribution default.
+        partitionMetaInfo.setBuckets(physicalPartition.getBucketNum() > 0 ?
+                physicalPartition.getBucketNum() : distributionInfo.getBucketNum());
         // REPLICATION_NUM
         partitionMetaInfo.setReplication_num(partitionInfo.getReplicationNum(partition.getId()));
         // DATA_SIZE
@@ -509,6 +529,16 @@ public class InformationSchemaDataSource {
         context.setCurrentUserIdentity(result.currentUser);
         context.setCurrentRoleIds(result.currentUser);
 
+        PatternMatcher matcher = null;
+        boolean caseSensitive = CaseSensibility.DATABASE.getCaseSensibility();
+        if (request.isSetTable_name()) {
+            try {
+                matcher = PatternMatcher.createMysqlPattern(request.getTable_name(), caseSensitive);
+            } catch (SemanticException e) {
+                throw new TException("Pattern is in bad format: " + request.getTable_name());
+            }
+        }
+
         String catalogName = InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME;
         if (authInfo.isSetCatalog_name()) {
             catalogName = authInfo.getCatalog_name();
@@ -528,20 +558,28 @@ public class InformationSchemaDataSource {
                 locker.lockDatabase(db.getId(), LockType.READ);
                 List<String> tableNames = metadataMgr.listTableNames(context, catalogName, dbName);
                 for (String tableName : tableNames) {
-                    if (request.isSetTable_name()) {
-                        if (!tableName.equals(request.getTable_name())) {
-                            continue;
-                        }
+                    if (matcher != null && !matcher.match(tableName)) {
+                        continue;
                     }
 
                     BasicTable table = null;
                     try {
-                        table = metadataMgr.getBasicTable(context, catalogName, dbName, tableName);
+                        table = metadataMgr.getBasicTable(context, catalogName, dbName, tableName,
+                            Config.enable_external_catalog_information_schema_tables_access_full_metadata);
                     } catch (Exception e) {
                         LOG.warn(e.getMessage(), e);
                     }
                     if (table == null) {
                         continue;
+                    }
+
+                    if (table instanceof JDBCTable jt
+                            && Config.enable_external_catalog_information_schema_tables_access_full_metadata
+                            && !jt.isCommentFetched()) {
+                        metadataMgr.getOptionalMetadata(catalogName).ifPresent(m -> {
+                            jt.setComment(m.getTableComment(context, dbName, tableName));
+                            jt.setCommentFetched(true);
+                        });
                     }
 
                     try {
@@ -749,7 +787,6 @@ public class InformationSchemaDataSource {
         response.setTables_infos(tableInfos);
         return response;
     }
-
 
     public static TTableInfo genNormalTableInfo(BasicTable table, TTableInfo info) {
 

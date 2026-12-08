@@ -202,6 +202,13 @@ StatusOr<ColumnPtr> ArrayMapExpr::evaluate_lambda_expr(ExprContext* context, Chu
         ColumnPtr tmp_col;
         if (!cur_chunk->has_columns()) {
             ASSIGN_OR_RETURN(tmp_col, context->evaluate(_children[0], nullptr));
+            DCHECK_EQ(tmp_col->size(), 1);
+            // Now we cannot guarantee that a const column input will return a const column.
+            if (tmp_col->has_null()) {
+                tmp_col = ColumnHelper::create_const_null_column(1);
+            } else {
+                tmp_col = ConstColumn::create(ColumnHelper::get_data_column(tmp_col.get()), 1);
+            }
         } else {
             ASSIGN_OR_RETURN(tmp_col, context->evaluate(_children[0], cur_chunk.get()));
         }
@@ -217,8 +224,8 @@ StatusOr<ColumnPtr> ArrayMapExpr::evaluate_lambda_expr(ExprContext* context, Chu
             ASSIGN_OR_RETURN(auto tmp_col, context->evaluate(_children[0], cur_chunk.get()));
             tmp_col->check_or_die();
             // if result is a const column, we should unpack it first and make it to be the elements column of array column
-            column = ColumnHelper::unpack_and_duplicate_const_column(tmp_col->size(), tmp_col);
-            column = ColumnHelper::align_return_type(std::move(column), type().children[0], column->size(), true);
+            size_t num_rows = tmp_col->size();
+            column = ColumnHelper::align_return_type(std::move(tmp_col), type().children[0], num_rows, true);
         } else {
             ChunkAccumulator accumulator(DEFAULT_CHUNK_SIZE);
             RETURN_IF_ERROR(accumulator.push(std::move(cur_chunk)));
@@ -386,13 +393,32 @@ StatusOr<ColumnPtr> ArrayMapExpr::evaluate_checked(ExprContext* context, Chunk* 
                     ->get_total_elements_num(result_null_column);
 
     if (total_elements_num == 0) {
-        // if all input rows are empty arrays, return a const empty array column as result
+        // All non-null input arrays are empty. When some rows are null we cannot use a const
+        // column (null rows and empty-`[]` rows differ): build `num_rows` empty arrays and apply
+        // the per-row null mask so null inputs stay null instead of being rendered as `[]` (and
+        // so the row count is correct). With no null rows every row is identical, so a const
+        // empty array column is fine.
         column = ColumnHelper::create_column(type().children[0], true);
         auto aligned_offsets = UInt32Column::create(0);
+        if (result_null_column) {
+            // all-zero offsets (num_rows + 1 of them) -> every row is an empty array
+            aligned_offsets->append_default(chunk->num_rows() + 1);
+            auto array_col = ArrayColumn::create(std::move(column), std::move(aligned_offsets));
+            array_col->check_or_die();
+            auto result_null_mut = NullColumn::static_pointer_cast(std::move(*result_null_column).mutate());
+            // result_null_column may be shorter than num_rows when the nullable input is a
+            // const/single-row column that has not been materialized to chunk size; align the
+            // per-row null mask to the empty-array column (padded rows are non-null, since the
+            // all-null case already returned above) so the NullableColumn stays consistent.
+            result_null_mut->resize(chunk->num_rows());
+            auto result = NullableColumn::create(std::move(array_col), std::move(result_null_mut));
+            result->check_or_die();
+            return result;
+        }
         aligned_offsets->append_default(2);
         auto array_col = ArrayColumn::create(std::move(column), std::move(aligned_offsets));
         array_col->check_or_die();
-        auto result = ConstColumn::create(std::move(array_col), chunk->num_rows() - null_rows);
+        auto result = ConstColumn::create(std::move(array_col), chunk->num_rows());
         result->check_or_die();
         return result;
     }
@@ -429,6 +455,15 @@ int ArrayMapExpr::get_slot_ids(std::vector<SlotId>* slot_ids) const {
         num += (expr->get_slot_ids(slot_ids));
     }
     return num;
+}
+
+Status ArrayMapExpr::do_for_each_child(const std::function<Status(Expr*)>& callback) {
+    RETURN_IF_ERROR(Expr::do_for_each_child(callback));
+
+    for (const auto& [slot_id, expr] : _outer_common_exprs) {
+        RETURN_IF_ERROR(callback(expr));
+    }
+    return Status::OK();
 }
 
 } // namespace starrocks

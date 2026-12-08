@@ -417,7 +417,7 @@ public class OlapTable extends Table {
             olapTable.defaultDistributionInfo = this.defaultDistributionInfo.copy();
         }
         Map<Long, Partition> idToPartitions = new HashMap<>(this.idToPartition.size());
-        Map<String, Partition> nameToPartitions = Maps.newLinkedHashMap();
+        Map<String, Partition> nameToPartitions = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
         for (Map.Entry<Long, Partition> kv : this.idToPartition.entrySet()) {
             Partition copiedPartition = kv.getValue().shallowCopy();
             idToPartitions.put(kv.getKey(), copiedPartition);
@@ -1461,22 +1461,24 @@ public class OlapTable extends Table {
     }
 
     // This is a private method.
-    // Call public "dropPartitionAndReserveTablet" and "dropPartition"
+    // Call public "dropPartitionAndReserveTablet", "dropPartition" and "dropPartitionWithRetention"
     private void dropPartition(long dbId, String partitionName, boolean isForceDrop, boolean reserveTablets) {
         Partition partition = nameToPartition.get(partitionName);
         if (partition == null) {
             return;
         }
-
         if (!reserveTablets) {
             RecyclePartitionInfo recyclePartitionInfo = buildRecyclePartitionInfo(dbId, partition);
             recyclePartitionInfo.setRecoverable(!isForceDrop);
             GlobalStateMgr.getCurrentState().getRecycleBin().recyclePartition(recyclePartitionInfo);
         }
+        removePartitionFromInnerState(partition);
+    }
 
+    private void removePartitionFromInnerState(Partition partition) {
         partitionInfo.dropPartition(partition.getId());
         idToPartition.remove(partition.getId());
-        nameToPartition.remove(partitionName);
+        nameToPartition.remove(partition.getName());
         physicalPartitionIdToPartitionId.keySet().removeAll(partition.getSubPartitions()
                 .stream().map(PhysicalPartition::getId)
                 .collect(Collectors.toList()));
@@ -1518,6 +1520,33 @@ public class OlapTable extends Table {
 
     public void dropPartition(long dbId, String partitionName, boolean isForceDrop) {
         dropPartition(dbId, partitionName, isForceDrop, false);
+    }
+
+    /**
+     *  Try to retain the partition for a while to avoid tablet missing errors.
+     *  This method is used in `insert overwrite`, `mv rewrite` etc. scenarios,
+     *  where we don't want to delete data immediately
+     *
+     *  This method is not thread safe. The caller should ensure that this method is called under lock.
+     */
+    public void dropPartitionWithRetention(long dbId, String partitionName, long partitionRetentionPeriod) {
+        Partition partition = nameToPartition.get(partitionName);
+        if (partition == null) {
+            return;
+        }
+        if (partitionRetentionPeriod > 0) {
+            RecyclePartitionInfo recyclePartitionInfo = buildRecyclePartitionInfo(dbId, partition);
+            // mark the partition as not recoverable
+            recyclePartitionInfo.setRecoverable(false);
+            // retain partition tablets with specified period
+            recyclePartitionInfo.setRetentionPeriod(partitionRetentionPeriod);
+            GlobalStateMgr.getCurrentState().getRecycleBin().recyclePartition(recyclePartitionInfo);
+
+            removePartitionFromInnerState(partition);
+        } else {
+            // if `partitionRetentionPeriod` is not valid, fallback to drop partition forcefully
+            dropPartition(dbId, partitionName, true);
+        }
     }
 
     // check input partition has temporary partition
@@ -1693,7 +1722,9 @@ public class OlapTable extends Table {
     }
 
     public List<Partition> getNonEmptyPartitions() {
-        return idToPartition.values().stream().filter(Partition::hasData).collect(Collectors.toList());
+        return idToPartition.values().stream().filter(
+                        p -> !p.getName().startsWith(ExpressionRangePartitionInfo.SHADOW_PARTITION_PREFIX))
+                .filter(Partition::hasData).collect(Collectors.toList());
     }
 
     public int getNumberOfPartitions() {
@@ -2160,7 +2191,7 @@ public class OlapTable extends Table {
         }
 
         if (partitionInfo instanceof ExpressionRangePartitionInfo) {
-            ((ExpressionRangePartitionInfo) partitionInfo).updateSlotRef(nameToColumn);
+            ((ExpressionRangePartitionInfo) partitionInfo).updateSlotRef(idToColumn);
         } else if (partitionInfo instanceof ListPartitionInfo) {
             ((ListPartitionInfo) partitionInfo).updateLiteralExprValues(idToColumn);
         }
@@ -2649,6 +2680,27 @@ public class OlapTable extends Table {
         tableProperty.buildReplicatedStorage();
     }
 
+    public boolean enableStatisticCollectOnFirstLoad() {
+        if (tableProperty != null) {
+            return tableProperty.enableStatisticCollectOnFirstLoad();
+        }
+        return true;
+    }
+
+    public boolean isSetEnableStatisticCollectOnFirstLoad() {
+        return tableProperty != null && tableProperty.isSetEnableStatisticCollectOnFirstLoad();
+    }
+
+    public void setEnableStatisticCollectOnFirstLoad(boolean enable) {
+        if (tableProperty == null) {
+            tableProperty = new TableProperty(new HashMap<>());
+        }
+        tableProperty.modifyTableProperties(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_COLLECT_ON_FIRST_LOAD,
+                Boolean.valueOf(enable).toString());
+        tableProperty.buildEnableStatisticCollectOnFirstLoad();
+        tableProperty.setEnableStatisticCollectOnFirstLoad(enable);
+    }
+
     public Long getAutomaticBucketSize() {
         if (!(defaultDistributionInfo instanceof RandomDistributionInfo) || !Config.enable_automatic_bucket) {
             return (long) 0;
@@ -2858,7 +2910,7 @@ public class OlapTable extends Table {
                 Partition oldPartition = nameToPartition.get(oldPartitionName);
                 if (oldPartition != null) {
                     // drop old partition
-                    dropPartition(dbId, oldPartitionName, true);
+                    dropPartitionWithRetention(dbId, oldPartitionName, Config.partition_recycle_retention_period_secs);
                 }
                 // add new partition
                 addPartition(partition);
@@ -2957,7 +3009,7 @@ public class OlapTable extends Table {
         // 1. drop old partitions
         for (String partitionName : partitionNames) {
             // This will also drop all tablets of the partition from TabletInvertedIndex
-            dropPartition(dbId, partitionName, true);
+            dropPartitionWithRetention(dbId, partitionName, Config.partition_recycle_retention_period_secs);
         }
 
         // 2. add temp partitions' range info to rangeInfo, and remove them from
@@ -2993,7 +3045,7 @@ public class OlapTable extends Table {
         // drop source partition
         Partition srcPartition = nameToPartition.get(sourcePartitionName);
         if (srcPartition != null) {
-            dropPartition(dbId, sourcePartitionName, true);
+            dropPartitionWithRetention(dbId, sourcePartitionName, Config.partition_recycle_retention_period_secs);
         }
 
         Partition partition = tempPartitions.getPartition(tempPartitionName);
@@ -3207,13 +3259,17 @@ public class OlapTable extends Table {
         tryToAssignIndexId();
         updateBaseCompactionForbiddenTimeRanges(false);
 
+        if (tableProperty != null) {
+            tableProperty.buildConstraint();
+        }
+
         // register constraints from global state manager
         GlobalConstraintManager globalConstraintManager = GlobalStateMgr.getCurrentState().getGlobalConstraintManager();
         globalConstraintManager.registerConstraint(this);
     }
 
     @Override
-    public void onCreate(Database db) {
+    public void onCreate(Database db) throws DdlException {
         super.onCreate(db);
 
         ColocateTableIndex colocateTableIndex = GlobalStateMgr.getCurrentState().getColocateTableIndex();
@@ -3440,6 +3496,11 @@ public class OlapTable extends Table {
         Boolean enableLoadProfile = enableLoadProfile();
         if (enableLoadProfile) {
             properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_LOAD_PROFILE, "true");
+        }
+
+        if (isSetEnableStatisticCollectOnFirstLoad()) {
+            properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_COLLECT_ON_FIRST_LOAD,
+                    Boolean.toString(enableStatisticCollectOnFirstLoad()));
         }
 
         // base compaction forbidden time ranges

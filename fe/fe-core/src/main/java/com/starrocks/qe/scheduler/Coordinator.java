@@ -55,25 +55,20 @@ public abstract class Coordinator {
         Coordinator createQueryScheduler(ConnectContext context,
                                          List<PlanFragment> fragments,
                                          List<ScanNode> scanNodes,
-                                         TDescriptorTable descTable);
+                                         TDescriptorTable descTable,
+                                         ExecPlan execPlan);
 
         Coordinator createInsertScheduler(ConnectContext context,
                                           List<PlanFragment> fragments,
                                           List<ScanNode> scanNodes,
-                                          TDescriptorTable descTable);
+                                          TDescriptorTable descTable,
+                                          ExecPlan execPlan);
 
         Coordinator createBrokerLoadScheduler(LoadPlanner loadPlanner);
 
         Coordinator createStreamLoadScheduler(LoadPlanner loadPlanner);
 
         Coordinator createSyncStreamLoadScheduler(StreamLoadPlanner planner, TNetworkAddress address);
-
-        Coordinator createNonPipelineBrokerLoadScheduler(Long jobId, TUniqueId queryId, DescriptorTable descTable,
-                                                         List<PlanFragment> fragments,
-                                                         List<ScanNode> scanNodes, String timezone, long startTime,
-                                                         Map<String, String> sessionVariables,
-                                                         ConnectContext context, long execMemLimit,
-                                                         long warehouseId);
 
         Coordinator createBrokerExportScheduler(Long jobId, TUniqueId queryId, DescriptorTable descTable,
                                                 List<PlanFragment> fragments,
@@ -84,7 +79,7 @@ public abstract class Coordinator {
 
         Coordinator createRefreshDictionaryCacheScheduler(ConnectContext context, TUniqueId queryId,
                                                           DescriptorTable descTable, List<PlanFragment> fragments,
-                                                          List<ScanNode> scanNodes);
+                                                          List<ScanNode> scanNodes, ExecPlan execPlan);
     }
 
     // ------------------------------------------------------------------------------------
@@ -106,9 +101,9 @@ public abstract class Coordinator {
         startScheduling(option);
     }
 
-    public void execWithQueryDeployExecutor() throws Exception {
+    public void execWithQueryDeployExecutor(ConnectContext context) throws Exception {
         ScheduleOption option = new ScheduleOption();
-        option.useQueryDeployExecutor = true;
+        option.useQueryDeployExecutor = context.getSessionVariable().isEnableConnectorDeployScanRangesBackground();
         startScheduling(option);
     }
 
@@ -265,4 +260,10 @@ public abstract class Coordinator {
     public abstract String getResourceGroupName();
 
     public abstract boolean isShortCircuit();
+
+    /**
+     * Release external resources held by scan nodes or connectors. Default no-op.
+     */
+    public void clearExternalResources() {
+    }
 }

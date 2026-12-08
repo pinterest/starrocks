@@ -25,17 +25,10 @@
 namespace starrocks::pipeline {
 
 void PipelineTimerTask::waitUtilFinished() {
-    if (_finished.load(std::memory_order_acquire)) {
-        return;
-    }
-    _has_consumer.store(true, std::memory_order_release);
-    std::unique_lock lock(_mutex);
-    while (!_finished) {
-        _cv.wait(lock);
-    }
+    _latch.wait();
 }
 
-void PipelineTimerTask::unschedule(PipelineTimer* timer) {
+void PipelineTimerTask::unschedule_and_wait(PipelineTimer* timer) {
     int rc = timer->unschedule(this);
     if (rc == 1) {
         waitUtilFinished();
@@ -68,6 +61,24 @@ Status PipelineTimer::schedule(PipelineTimerTask* task, const timespec& abstime)
 }
 
 int PipelineTimer::unschedule(PipelineTimerTask* task) {
+    return _thr->unschedule(task->tid());
+}
+
+static void RunLightTimerTask(void* arg) {
+    auto* task = static_cast<LightTimerTask*>(arg);
+    task->Run();
+}
+
+Status PipelineTimer::schedule(LightTimerTask* task, const timespec& abstime) {
+    TaskId tid = _thr->schedule(RunLightTimerTask, task, abstime);
+    if (tid == 0) {
+        return Status::InternalError(fmt::format("pipeline timer schedule task error:{}", berror(errno)));
+    }
+    task->set_tid(tid);
+    return Status::OK();
+}
+
+int PipelineTimer::unschedule(LightTimerTask* task) {
     return _thr->unschedule(task->tid());
 }
 

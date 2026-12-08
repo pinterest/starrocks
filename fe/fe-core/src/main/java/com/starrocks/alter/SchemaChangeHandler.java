@@ -1170,6 +1170,11 @@ public class SchemaChangeHandler extends AlterHandler {
             throw new DdlException("PERCENTILE_UNION must be used in AGG_KEYS");
         }
 
+        //type key column do not allow light schema change.
+        if (newColumn.isKey()) {
+            fastSchemaEvolution = false;
+        }
+
         // check if the new column already exist in base schema.
         // do not support adding new column which already exist in base schema.
         Optional<Column> foundColumn = olapTable.getBaseSchema().stream()
@@ -1177,11 +1182,6 @@ public class SchemaChangeHandler extends AlterHandler {
         if (foundColumn.isPresent() && newColumn.equals(foundColumn.get())) {
             throw new DdlException(
                     "Can not add column which already exists in base table: " + newColName);
-        }
-
-        // TODO shared-nothing needs to modify codes on BE side, and will support fast schema evolution later
-        if (newColumn.isKey() && RunMode.isSharedNothingMode()) {
-            fastSchemaEvolution = false;
         }
 
         // check if the new column already exist in column id.
@@ -1521,6 +1521,7 @@ public class SchemaChangeHandler extends AlterHandler {
             dataBuilder.withWarehouse(warehouseId);
         }
 
+        long baseIndexId = olapTable.getBaseIndexId();
         Map<Integer, Column> columnUniqueIdToColumn = Maps.newHashMap();
         // begin checking each table
         // ATTN: DO NOT change any meta in this loop
@@ -1608,7 +1609,49 @@ public class SchemaChangeHandler extends AlterHandler {
             checkDistributionColumnChange(olapTable, alterSchema, alterIndexId);
 
             // 5. calc short key
-            calculateShortKey(olapTable, alterIndexId, alterSchema, indexIdToProperties.get(alterIndexId), dataBuilder);
+            List<Integer> sortKeyIdxes = new ArrayList<>();
+            List<Integer> sortKeyUniqueIds = new ArrayList<>();
+            MaterializedIndexMeta index = olapTable.getIndexMetaByIndexId(alterIndexId);
+            // if sortKeyUniqueIds is empty, the table maybe create in old version and we should use sortKeyIdxes
+            // to determine which columns are sort key columns
+            boolean useSortKeyUniqueId = (index.getSortKeyUniqueIds() != null) &&
+                    (!index.getSortKeyUniqueIds().isEmpty());
+            if (index.getSortKeyIdxes() != null && baseIndexId == alterIndexId) {
+                List<Integer> originSortKeyIdxes = index.getSortKeyIdxes();
+                for (Integer colIdx : originSortKeyIdxes) {
+                    String columnName = index.getSchema().get(colIdx).getName();
+                    Optional<Column> oneCol =
+                            alterSchema.stream().filter(c -> c.nameEquals(columnName, true)).findFirst();
+                    if (oneCol.isEmpty()) {
+                        LOG.warn("Sort Key Column[" + columnName + "] not exists in new schema");
+                        throw new DdlException("Sort Key Column[" + columnName + "] not exists in new schema");
+                    }
+                    int sortKeyIdx = alterSchema.indexOf(oneCol.get());
+                    sortKeyIdxes.add(sortKeyIdx);
+                    if (useSortKeyUniqueId) {
+                        sortKeyUniqueIds.add(alterSchema.get(sortKeyIdx).getUniqueId());
+                    }
+                }
+
+                appendNewKeyColumnsToSortKey(olapTable.getKeysType(), alterSchema,
+                        sortKeyIdxes, useSortKeyUniqueId ? sortKeyUniqueIds : null);
+            }
+            if (!sortKeyIdxes.isEmpty()) {
+                short newShortKeyCount = GlobalStateMgr.calcShortKeyColumnCount(alterSchema,
+                        indexIdToProperties.get(alterIndexId),
+                        sortKeyIdxes);
+                LOG.debug("alter index[{}] short key column count: {}", alterIndexId, newShortKeyCount);
+                dataBuilder.withNewIndexShortKeyCount(alterIndexId,
+                        newShortKeyCount).withNewIndexSchema(alterIndexId, alterSchema);
+                dataBuilder.withSortKeyIdxes(sortKeyIdxes);
+                dataBuilder.withSortKeyUniqueIds(sortKeyUniqueIds);
+            } else {
+                short newShortKeyCount = GlobalStateMgr.calcShortKeyColumnCount(alterSchema,
+                        indexIdToProperties.get(alterIndexId));
+                LOG.debug("alter index[{}] short key column count: {}", alterIndexId, newShortKeyCount);
+                dataBuilder.withNewIndexShortKeyCount(alterIndexId,
+                        newShortKeyCount).withNewIndexSchema(alterIndexId, alterSchema);
+            }
 
             // 6. check the uniqueness of column unique id
             if (olapTable.getMaxColUniqueId() > Column.COLUMN_UNIQUE_ID_INIT_VALUE) {
@@ -1629,84 +1672,29 @@ public class SchemaChangeHandler extends AlterHandler {
         return dataBuilder.build();
     }
 
-    private void calculateShortKey(OlapTable olapTable, long alterIndexId, List<Column> alterSchema,
-               Map<String, String> indexProperties, SchemaChangeData.Builder dataBuilder) throws DdlException {
-        List<Integer> sortKeyIdxes = new ArrayList<>();
-        List<Integer> sortKeyUniqueIds = new ArrayList<>();
-        MaterializedIndexMeta index = olapTable.getIndexMetaByIndexId(alterIndexId);
-        List<Column> originSchema = index.getSchema();
-        // if sortKeyUniqueIds is empty, the table maybe create in old version and we should use sortKeyIdxes
-        // to determine which columns are sort key columns
-        boolean useSortKeyUniqueId = (index.getSortKeyUniqueIds() != null) &&
-                (!index.getSortKeyUniqueIds().isEmpty());
-        if (index.getSortKeyIdxes() != null && olapTable.getBaseIndexId() == alterIndexId) {
-            List<Integer> originSortKeyIdxes = index.getSortKeyIdxes();
-            for (Integer colIdx : originSortKeyIdxes) {
-                String columnName = originSchema.get(colIdx).getName();
-                Optional<Column> oneCol =
-                        alterSchema.stream().filter(c -> c.nameEquals(columnName, true)).findFirst();
-                if (oneCol.isEmpty()) {
-                    LOG.warn("Sort Key Column[" + columnName + "] not exists in new schema");
-                    throw new DdlException("Sort Key Column[" + columnName + "] not exists in new schema");
-                }
-                int sortKeyIdx = alterSchema.indexOf(oneCol.get());
-                sortKeyIdxes.add(sortKeyIdx);
-                if (useSortKeyUniqueId) {
-                    sortKeyUniqueIds.add(alterSchema.get(sortKeyIdx).getUniqueId());
+    /**
+     * For AGG_KEYS/UNIQUE_KEYS tables, sort key must include all key columns.
+     * This method appends newly added key columns to the end of the sort key lists,
+     * regardless of where the column was inserted in the schema (e.g. AFTER / FIRST).
+     *
+     * @param sortKeyUniqueIds if non-null, newly appended columns' unique IDs are also added to this list
+     */
+    private static void appendNewKeyColumnsToSortKey(
+            KeysType keysType, List<Column> schema,
+            List<Integer> sortKeyIdxes, @Nullable List<Integer> sortKeyUniqueIds) {
+        if (keysType != KeysType.AGG_KEYS && keysType != KeysType.UNIQUE_KEYS) {
+            return;
+        }
+        Set<Integer> existing = new HashSet<>(sortKeyIdxes);
+        for (int i = 0; i < schema.size(); i++) {
+            Column col = schema.get(i);
+            if (col.isKey() && !existing.contains(i)) {
+                sortKeyIdxes.add(i);
+                if (sortKeyUniqueIds != null) {
+                    sortKeyUniqueIds.add(col.getUniqueId());
                 }
             }
         }
-
-        if (!sortKeyIdxes.isEmpty()) {
-            short newShortKeyCount = GlobalStateMgr.calcShortKeyColumnCount(alterSchema,
-                    indexProperties, sortKeyIdxes);
-            LOG.debug("alter index[{}] short key column count: {}", alterIndexId, newShortKeyCount);
-
-            List<Integer> originSortKeyIdxes = index.getSortKeyIdxes();
-            List<Column> originShortKeyColumns = new ArrayList<>();
-            for (int i = 0; i < index.getShortKeyColumnCount(); i++) {
-                originShortKeyColumns.add(originSchema.get(originSortKeyIdxes.get(i)));
-            }
-            List<Column> newShortKeyColumns = new ArrayList<>();
-            for (int i = 0; i < newShortKeyCount; i++) {
-                newShortKeyColumns.add(alterSchema.get(sortKeyIdxes.get(i)));
-            }
-            boolean isShortKeyChanged = isShortKeyChanged(originShortKeyColumns, newShortKeyColumns);
-            dataBuilder.withNewIndexShortKeyCount(alterIndexId,
-                    newShortKeyCount, isShortKeyChanged).withNewIndexSchema(alterIndexId, alterSchema);
-            dataBuilder.withSortKeyIdxes(sortKeyIdxes);
-            dataBuilder.withSortKeyUniqueIds(sortKeyUniqueIds);
-        } else {
-            short newShortKeyCount = GlobalStateMgr.calcShortKeyColumnCount(alterSchema, indexProperties);
-            LOG.debug("alter index[{}] short key column count: {}", alterIndexId, newShortKeyCount);
-            
-            List<Column> originShortKeyColumns = new ArrayList<>();
-            for (int i = 0; i < index.getShortKeyColumnCount(); i++) {
-                originShortKeyColumns.add(originSchema.get(i));
-            }
-            List<Column> newShortKeyColumns = new ArrayList<>();
-            for (int i = 0; i < newShortKeyCount; i++) {
-                newShortKeyColumns.add(alterSchema.get(i));
-            }
-            boolean isShortKeyChanged = isShortKeyChanged(originShortKeyColumns, newShortKeyColumns);
-            dataBuilder.withNewIndexShortKeyCount(alterIndexId,
-                    newShortKeyCount, isShortKeyChanged).withNewIndexSchema(alterIndexId, alterSchema);
-        }
-    }
-
-    private boolean isShortKeyChanged(List<Column> originShortKeyColumns, List<Column> newShortKeyColumns) {
-        if (originShortKeyColumns.size() != newShortKeyColumns.size()) {
-            return true;
-        }
-        for (int i = 0; i < originShortKeyColumns.size(); i++) {
-            Column originColumn = originShortKeyColumns.get(i);
-            Column newColumn = newShortKeyColumns.get(i);
-            if (!originColumn.getName().equalsIgnoreCase(newColumn.getName())
-                    || !originColumn.getType().equals(newColumn.getType())) {
-                return true;
-            }
-        }
-        return false;
     }
 
     protected static Map<String, Column> buildSchemaMapFromList(List<Column> schema, boolean ignorePrefix,
@@ -1906,17 +1894,6 @@ public class SchemaChangeHandler extends AlterHandler {
         getAlterJobV2Infos(db, type, ImmutableList.copyOf(alterJobsV2.values()), schemaChangeJobInfos);
     }
 
-    public Optional<Long> getActiveTxnIdOfTable(long tableId) {
-        Map<Long, AlterJobV2> alterJobV2Map = getAlterJobsV2();
-        for (AlterJobV2 job : alterJobV2Map.values()) {
-            AlterJobV2.JobState state = job.getJobState();
-            if (job.getTableId() == tableId && state != AlterJobV2.JobState.FINISHED && state != AlterJobV2.JobState.CANCELLED) {
-                return job.getTransactionId();
-            }
-        }
-        return Optional.empty();
-    }
-
     @VisibleForTesting
     @Nullable
     public AlterJobV2 analyzeAndCreateJob(List<AlterClause> alterClauses, Database db, OlapTable olapTable) throws
@@ -1945,6 +1922,8 @@ public class SchemaChangeHandler extends AlterHandler {
         List<Index> newIndexes = olapTable.getCopiedIndexes();
         Map<String, String> propertyMap = new HashMap<>();
         Set<String> modifyFieldColumns = new HashSet<>();
+        // NOTE: be very careful with the order of processing alter clauses and early return!!!
+        // It is in a for-loop!
         for (AlterClause alterClause : alterClauses) {
             if (alterClause instanceof AlterTableColumnClause) {
                 if (!propertyMap.isEmpty()) {
@@ -1996,6 +1975,10 @@ public class SchemaChangeHandler extends AlterHandler {
                 // modify column
                 fastSchemaEvolution &= processModifyColumn(modifyColumnClause, olapTable, indexSchemaMap);
             } else if (alterClause instanceof ModifyColumnCommentClause) {
+                // AlterTableStatementAnalyzer.checkAlterOpConflict() allows batch processing SCHEMA_CHANGE clauses.
+                if (alterClauses.size() > 1) {
+                    throw new DdlException("MODIFY COLUMN COMMENT can not be combined with other alter operations");
+                }
                 processModifyColumnComment((ModifyColumnCommentClause) alterClause, db, olapTable, indexSchemaMap);
                 return null;
             } else if (alterClause instanceof AddFieldClause) {
@@ -2029,12 +2012,16 @@ public class SchemaChangeHandler extends AlterHandler {
                 // reorder column
                 fastSchemaEvolution = false;
                 if (changeSortKeyColumn((ReorderColumnsClause) alterClause, olapTable)) {
+                    // AlterTableStatementAnalyzer.checkAlterOpConflict() allows batch processing SCHEMA_CHANGE clauses.
+                    if (alterClauses.size() > 1) {
+                        // This must be checked because it will do early return later.
+                        throw new DdlException("MODIFY SORT KEY COLUMNS can not be combined with other alter operations");
+                    }
                     // do modify sort key column
                     List<Integer> sortKeyIdxes = new ArrayList<>();
                     List<Integer> sortKeyUniqueIds = new ArrayList<>();
                     processModifySortKeyColumn((ReorderColumnsClause) alterClause, olapTable, indexSchemaMap, sortKeyIdxes,
                             sortKeyUniqueIds);
-
                     // If optimized olap table contains related mvs, set those mv state to inactive.
                     AlterMVJobExecutor.inactiveRelatedMaterializedView(olapTable,
                             MaterializedViewExceptions.inactiveReasonForBaseTableReorderColumns(olapTable.getName()), false);
@@ -2057,6 +2044,8 @@ public class SchemaChangeHandler extends AlterHandler {
                 fastSchemaEvolution = false;
                 processDropIndex((DropIndexClause) alterClause, olapTable, newIndexes);
             } else if (alterClause instanceof OptimizeClause) {
+                // AlterTableStatementAnalyzer.checkAlterOpConflict() ensures the OPTIMIZE clause is alone.
+                Preconditions.checkState(alterClauses.size() == 1);
                 return createOptimizeTableJob((OptimizeClause) alterClause, db, olapTable, propertyMap);
             } else {
                 Preconditions.checkState(false);
@@ -2065,9 +2054,6 @@ public class SchemaChangeHandler extends AlterHandler {
 
         SchemaChangeData schemaChangeData = finalAnalyze(db, olapTable, indexSchemaMap, propertyMap, newIndexes,
                 modifyFieldColumns);
-        if (schemaChangeData.isShortKeyChanged()) {
-            fastSchemaEvolution = false;
-        }
 
         if (schemaChangeData.getNewIndexSchema().isEmpty() && !schemaChangeData.isHasIndexChanged()) {
             // Nothing changed.
@@ -2890,6 +2876,7 @@ public class SchemaChangeHandler extends AlterHandler {
 
                 List<Integer> sortKeyUniqueIds = currentIndexMeta.getSortKeyUniqueIds();
                 List<Integer> newSortKeyIdxes = new ArrayList<>();
+                List<Integer> newSortKeyUniqueIds = new ArrayList<>();
                 if (sortKeyUniqueIds != null) {
                     for (Integer uniqueId : sortKeyUniqueIds) {
                         Optional<Column> col = indexSchema.stream().filter(c -> c.getUniqueId() == uniqueId).findFirst();
@@ -2898,12 +2885,17 @@ public class SchemaChangeHandler extends AlterHandler {
                         }
                         int sortKeyIdx = indexSchema.indexOf(col.get());
                         newSortKeyIdxes.add(sortKeyIdx);
+                        newSortKeyUniqueIds.add(uniqueId);
                     }
+
+                    appendNewKeyColumnsToSortKey(olapTable.getKeysType(), indexSchema,
+                            newSortKeyIdxes, newSortKeyUniqueIds);
                 }
 
                 currentIndexMeta.setSchema(indexSchema);
                 if (!newSortKeyIdxes.isEmpty()) {
                     currentIndexMeta.setSortKeyIdxes(newSortKeyIdxes);
+                    currentIndexMeta.setSortKeyUniqueIds(newSortKeyUniqueIds);
                 }
 
                 int currentSchemaVersion = currentIndexMeta.getSchemaVersion();
@@ -3023,6 +3015,8 @@ public class SchemaChangeHandler extends AlterHandler {
                     .setSortKeyIndexes(schemaChangeData.getSortKeyIdxes())
                     .setSortKeyUniqueIds(schemaChangeData.getSortKeyUniqueIds())
                     .setIndexes(schemaChangeData.getIndexes())
+                    .setCompressionType(schemaChangeData.getTable().getCompressionType())
+                    .setCompressionLevel(schemaChangeData.getTable().getCompressionLevel())
                     .build();
             job.setIndexTabletSchema(indexId, indexName, schemaInfo);
         }

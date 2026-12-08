@@ -115,6 +115,11 @@ public class PhysicalPartition extends MetaObject implements GsonPostProcessable
 
     private final AtomicLong lastSuccVacuumVersion = new AtomicLong(0);
 
+    // Purpose: the previous autovacuum round's computeMinActiveTxnId(), used to debounce a
+    //   transiently-too-high value (begin-vs-vacuum race) before allowing txn-log deletion.
+    // Persistence: in-memory only, NOT persisted (no @SerializedName); resets to 0 on restart/failover.
+    private volatile long lastMinActiveTxnId = 0;
+
     @SerializedName(value = "bucketNum")
     private int bucketNum = 0;
     
@@ -215,6 +220,14 @@ public class PhysicalPartition extends MetaObject implements GsonPostProcessable
         this.lastSuccVacuumVersion.set(lastSuccVacuumVersion);
     }
 
+    public long getLastMinActiveTxnId() {
+        return lastMinActiveTxnId;
+    }
+
+    public void setLastMinActiveTxnId(long lastMinActiveTxnId) {
+        this.lastMinActiveTxnId = lastMinActiveTxnId;
+    }
+
     public long getExtraFileSize() {
         return extraFileSize.get();
     }
@@ -235,8 +248,10 @@ public class PhysicalPartition extends MetaObject implements GsonPostProcessable
     public void updateVersionForRestore(long visibleVersion) {
         this.setVisibleVersion(visibleVersion, System.currentTimeMillis());
         this.nextVersion = this.visibleVersion + 1;
-        LOG.info("update partition {} version for restore: visible: {}, next: {}",
-                id, visibleVersion, nextVersion);
+        this.dataVersion = this.visibleVersion;
+        this.nextDataVersion = this.nextVersion;
+        LOG.info("update partition {} version for restore: visible: {}, next: {}, dataVersion: {}, nextDataVersion: {}",
+                id, visibleVersion, nextVersion, dataVersion, nextDataVersion);
     }
 
     public void updateVisibleVersion(long visibleVersion) {
@@ -426,7 +441,7 @@ public class PhysicalPartition extends MetaObject implements GsonPostProcessable
         // The fe unit test need to check the selected index id without any data.
         // So if set FeConstants.runningUnitTest, we can ensure that the number of partitions is not empty,
         // And the test case can continue to execute the logic of 'select best roll up'
-        return ((visibleVersion != PARTITION_INIT_VERSION)
+        return ((dataVersion != PARTITION_INIT_VERSION && visibleVersion != PARTITION_INIT_VERSION)
                 || FeConstants.runningUnitTest);
     }
 

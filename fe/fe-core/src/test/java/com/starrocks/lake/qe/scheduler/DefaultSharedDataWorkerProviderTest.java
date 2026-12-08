@@ -72,6 +72,7 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class DefaultSharedDataWorkerProviderTest {
     private Map<Long, ComputeNode> id2Backend;
@@ -784,5 +785,30 @@ public class DefaultSharedDataWorkerProviderTest {
 
         provider.setAllowGetAnyWorker(false);
         Assertions.assertNull(provider.getWorkerById(nodeId2));
+    }
+
+    @Test
+    public void testReportNotFoundException() {
+        WorkerProvider provider = new DefaultSharedDataWorkerProvider(
+                ImmutableMap.copyOf(id2AllNodes), ImmutableMap.copyOf(id2AllNodes), 0);
+
+        assertThatThrownBy(provider::reportWorkerNotFoundException)
+                .isInstanceOf(NonRecoverableException.class)
+                .hasMessageContaining("Compute node not found. Check if any compute node is down. " +
+                        "nodeId: -1 compute node: ");
+        assertThatThrownBy(() -> provider.reportWorkerNotFoundException("prefix:"))
+                .isInstanceOf(NonRecoverableException.class)
+                .hasMessageContaining("prefix:Compute node not found. Check if any compute node is down. " +
+                        "nodeId: -1 compute node: ");
+
+        assertThatThrownBy(provider::reportDataNodeNotFoundException)
+                .isInstanceOf(NonRecoverableException.class)
+                .hasMessageContaining("Compute node not found. Check if any compute node is down. " +
+                        "nodeId: -1 compute node: ");
+
+        assertThatThrownBy(() -> provider.selectWorker(9999)) // select a non-existing worker
+                .isInstanceOf(NonRecoverableException.class)
+                .hasMessageContaining("Compute node not found. Check if any compute node is down. " +
+                        "nodeId: 9999 compute node: ");
     }
 }

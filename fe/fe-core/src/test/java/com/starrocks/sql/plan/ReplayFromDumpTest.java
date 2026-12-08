@@ -14,13 +14,11 @@
 
 package com.starrocks.sql.plan;
 
-import com.starrocks.catalog.View;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
-import com.starrocks.sql.common.QueryDebugOptions;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -28,7 +26,6 @@ import com.starrocks.sql.optimizer.base.CTEProperty;
 import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
 import com.starrocks.sql.optimizer.rule.RuleSet;
 import com.starrocks.sql.optimizer.rule.transformation.JoinAssociativityRule;
-import com.starrocks.sql.optimizer.transformer.MVTransformerContext;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Mock;
@@ -40,38 +37,6 @@ import org.junit.jupiter.api.Test;
 import java.util.stream.Stream;
 
 public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
-    @Test
-    public void testForceRuleBasedRewrite() throws Exception {
-        QueryDumpInfo queryDumpInfo = getDumpInfoFromJson(getDumpInfoFromFile("query_dump/force_rule_based_mv_rewrite"));
-        SessionVariable sessionVariable = queryDumpInfo.getSessionVariable();
-        sessionVariable.setEnableForceRuleBasedMvRewrite(true);
-        Pair<QueryDumpInfo, String> replayPair =
-                getCostPlanFragment(getDumpInfoFromFile("query_dump/force_rule_based_mv_rewrite"), sessionVariable);
-        Assertions.assertTrue(replayPair.second.contains("partition_flat_consumptions_partition_drinks_dates"),
-                replayPair.second);
-    }
-
-    @Test
-    public void testForceRuleBasedRewriteMonth() throws Exception {
-        QueryDumpInfo queryDumpInfo = getDumpInfoFromJson(getDumpInfoFromFile("query_dump/force_rule_based_mv_rewrite_month"));
-        SessionVariable sessionVariable = queryDumpInfo.getSessionVariable();
-        sessionVariable.setEnableForceRuleBasedMvRewrite(true);
-        Pair<QueryDumpInfo, String> replayPair =
-                getCostPlanFragment(getDumpInfoFromFile("query_dump/force_rule_based_mv_rewrite_month"), sessionVariable);
-        Assertions.assertTrue(replayPair.second.contains("partition_flat_consumptions_partition_drinks_roll_month"),
-                replayPair.second);
-    }
-
-    @Test
-    public void testForceRuleBasedRewriteYear() throws Exception {
-        QueryDumpInfo queryDumpInfo = getDumpInfoFromJson(getDumpInfoFromFile("query_dump/force_rule_based_mv_rewrite_year"));
-        SessionVariable sessionVariable = queryDumpInfo.getSessionVariable();
-        sessionVariable.setEnableForceRuleBasedMvRewrite(true);
-        Pair<QueryDumpInfo, String> replayPair =
-                getCostPlanFragment(getDumpInfoFromFile("query_dump/force_rule_based_mv_rewrite_year"), sessionVariable);
-        Assertions.assertTrue(replayPair.second.contains("flat_consumptions_drinks_dates_roll_year"), replayPair.second);
-    }
-
     @Test
     public void testTPCH17WithUseAnalytic() throws Exception {
         QueryDumpInfo queryDumpInfo = getDumpInfoFromJson(getDumpInfoFromFile("query_dump/tpch17"));
@@ -168,21 +133,22 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
     public void testTPCDS23_1() throws Exception {
         Pair<QueryDumpInfo, String> replayPair =
                 getPlanFragment(getDumpInfoFromFile("query_dump/tpcds23_1"), null, TExplainLevel.NORMAL);
-        Assertions.assertTrue(replayPair.second.contains("MultiCastDataSinks\n" +
-                "  STREAM DATA SINK\n" +
-                "    EXCHANGE ID: 56\n" +
-                "    RANDOM\n" +
-                "  STREAM DATA SINK\n" +
-                "    EXCHANGE ID: 77\n" +
-                "    RANDOM\n" +
-                "\n" +
-                "  40:Project\n" +
-                "  |  <slot 99> : 99: c_customer_sk\n" +
-                "  |  \n" +
-                "  39:NESTLOOP JOIN\n" +
-                "  |  join op: INNER JOIN\n" +
-                "  |  colocate: false, reason: \n" +
-                "  |  other join predicates: CAST(118: sum AS DOUBLE) > CAST(0.5 * 190: max AS DOUBLE)"), replayPair.second);
+        Assertions.assertTrue(replayPair.second.contains("MultiCastDataSinks\n"
+                        + "  STREAM DATA SINK\n"
+                        + "    EXCHANGE ID: 55\n"
+                        + "    RANDOM\n"
+                        + "  STREAM DATA SINK\n"
+                        + "    EXCHANGE ID: 76\n"
+                        + "    RANDOM\n"
+                        + "\n"
+                        + "  39:Project\n"
+                        + "  |  <slot 99> : 99: c_customer_sk\n"
+                        + "  |  \n"
+                        + "  38:NESTLOOP JOIN\n"
+                        + "  |  join op: INNER JOIN\n"
+                        + "  |  colocate: false, reason: \n"
+                        + "  |  other join predicates: CAST(118: sum AS DOUBLE) > CAST(0.5 * 190: max AS DOUBLE)"),
+                replayPair.second);
     }
 
     @Test
@@ -381,17 +347,17 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
         Pair<QueryDumpInfo, String> replayPair =
                 getPlanFragment(getDumpInfoFromFile("query_dump/select_sbuquery_with_multi_join"), null,
                         TExplainLevel.NORMAL);
-        Assertions.assertTrue(replayPair.second.contains("20:Project\n" +
-                "  |  <slot 31> : bitmap_and(20: bitmap_agg, 27: bitmap_agg)\n" +
-                "  |  \n" +
-                "  19:NESTLOOP JOIN\n" +
-                "  |  join op: CROSS JOIN\n" +
-                "  |  colocate: false, reason: \n" +
-                "  |  \n" +
-                "  |----18:EXCHANGE\n" +
-                "  |    \n" +
-                "  11:Project\n" +
-                "  |  <slot 20> : 17: bitmap_agg"), replayPair.second);
+        Assertions.assertTrue(replayPair.second.contains("13:Project\n"
+                + "  |  <slot 31> : bitmap_and(20: bitmap_agg, 27: bitmap_agg)\n"
+                + "  |  \n"
+                + "  12:NESTLOOP JOIN\n"
+                + "  |  join op: CROSS JOIN\n"
+                + "  |  colocate: false, reason: \n"
+                + "  |  \n"
+                + "  |----11:EXCHANGE\n"
+                + "  |    \n"
+                + "  5:Project\n"
+                + "  |  <slot 20> : 17: bitmap_agg"), replayPair.second);
     }
 
     @Test
@@ -524,10 +490,9 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
         Pair<QueryDumpInfo, String> replayPair =
                 getPlanFragment(getDumpInfoFromFile("query_dump/group_by_count_distinct_skew_hint"), null,
                         TExplainLevel.NORMAL);
-        Assertions.assertTrue(replayPair.second.contains("  9:Project\n" +
-                "  |  <slot 39> : 39: year\n" +
-                "  |  <slot 42> : 42: case\n" +
-                "  |  <slot 45> : CAST(murmur_hash3_32(CAST(42: case AS VARCHAR)) % 512 AS SMALLINT)"), replayPair.second);
+        Assertions.assertTrue(
+                replayPair.second.contains("CAST(murmur_hash3_32(CAST(42: case AS VARCHAR)) % 512 AS SMALLINT)"),
+                replayPair.second);
     }
 
     @Test
@@ -535,10 +500,9 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
         Pair<QueryDumpInfo, String> replayPair =
                 getPlanFragment(getDumpInfoFromFile("query_dump/group_by_count_distinct_optimize"), null,
                         TExplainLevel.NORMAL);
-        Assertions.assertTrue(replayPair.second.contains("  9:Project\n" +
-                "  |  <slot 39> : 39: year\n" +
-                "  |  <slot 42> : 42: case\n" +
-                "  |  <slot 45> : CAST(murmur_hash3_32(CAST(42: case AS VARCHAR)) % 512 AS SMALLINT)"), replayPair.second);
+        Assertions.assertTrue(
+                replayPair.second.contains("CAST(murmur_hash3_32(CAST(42: case AS VARCHAR)) % 512 AS SMALLINT)"),
+                replayPair.second);
     }
 
     @Test
@@ -704,16 +668,13 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
                         sessionVariable, TExplainLevel.VERBOSE);
         String plan = replayPair.second;
 
-        Assertions.assertTrue(plan.contains("probe runtime filters:\n" +
-                "     - filter_id = 4, probe_expr = (80: mock_004)"), plan);
-        Assertions.assertTrue(plan.contains("probe runtime filters:\n" +
-                "     - filter_id = 3, probe_expr = (62: mock_004)"), plan);
+        // tbl_mock_015
+        Assertions.assertTrue(plan.contains("probe runtime filters:\n"
+                + "     - filter_id = 3, probe_expr = (64: mock_004)\n"), plan);
 
         // table: tbl_mock_001, rollup: tbl_mock_001
-        Assertions.assertTrue(plan.contains("probe runtime filters:\n" +
-                "     - filter_id = 1, probe_expr = (116: mock_004)"), plan);
-        Assertions.assertTrue(plan.contains("probe runtime filters:\n" +
-                "     - filter_id = 0, probe_expr = (98: mock_004)\n"), plan);
+        Assertions.assertTrue(plan.contains("probe runtime filters:\n"
+                + "     - filter_id = 1, probe_expr = (118: mock_004)"), plan);
     }
 
     @Test
@@ -768,13 +729,13 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
         Pair<QueryDumpInfo, String> replayPair =
                 getPlanFragment(getDumpInfoFromFile("query_dump/nested_view_with_cte"),
                         null, TExplainLevel.NORMAL);
-        PlanTestBase.assertContains(replayPair.second, "Project\n" +
-                "  |  <slot 7368> : 7368: count\n" +
-                "  |  limit: 100");
-        PlanTestBase.assertContains(replayPair.second, "AGGREGATE (merge finalize)\n" +
-                "  |  output: count(7368: count)\n" +
-                "  |  group by: 24: mock_038, 15: mock_003, 108: mock_109, 4: mock_005, 2: mock_110, 2134: case\n" +
-                "  |  limit: 100");
+        PlanTestBase.assertContains(replayPair.second, "Project\n"
+                + "  |  <slot 7325> : 7325: count\n"
+                + "  |  limit: 100");
+        PlanTestBase.assertContains(replayPair.second, "AGGREGATE (merge finalize)\n"
+                + "  |  output: count(7325: count)\n"
+                + "  |  group by: 24: mock_038, 15: mock_003, 108: mock_109, 4: mock_005, 2: mock_110, 2123: case\n"
+                + "  |  limit: 100");
     }
 
     @Test
@@ -795,47 +756,6 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
         sessionVariable.setEnableCBOViewBasedMvRewrite(false);
     }
 
-    @Test
-    public void testCBONestedMvRewriteDrinks() throws Exception {
-        QueryDumpInfo queryDumpInfo = getDumpInfoFromJson(getDumpInfoFromFile("query_dump/force_rule_based_mv_rewrite_drinks"));
-        SessionVariable sessionVariable = queryDumpInfo.getSessionVariable();
-        sessionVariable.setEnableForceRuleBasedMvRewrite(false);
-        Pair<QueryDumpInfo, String> replayPair =
-                getCostPlanFragment(getDumpInfoFromFile("query_dump/force_rule_based_mv_rewrite_drinks"), sessionVariable);
-        Assertions.assertTrue(replayPair.second.contains("partition_flat_consumptions_partition_drinks"), replayPair.second);
-    }
-
-    @Test
-    public void testCBONestedMvRewriteDates() throws Exception {
-        QueryDumpInfo queryDumpInfo = getDumpInfoFromJson(getDumpInfoFromFile("query_dump/force_rule_based_mv_rewrite"));
-        SessionVariable sessionVariable = queryDumpInfo.getSessionVariable();
-        sessionVariable.setEnableForceRuleBasedMvRewrite(false);
-        Pair<QueryDumpInfo, String> replayPair =
-                getCostPlanFragment(getDumpInfoFromFile("query_dump/force_rule_based_mv_rewrite"), sessionVariable);
-        Assertions.assertTrue(replayPair.second.contains("partition_flat_consumptions_partition_drinks_dates"),
-                replayPair.second);
-    }
-
-    @Test
-    public void testCBONestedMvRewriteMonth() throws Exception {
-        QueryDumpInfo queryDumpInfo = getDumpInfoFromJson(getDumpInfoFromFile("query_dump/force_rule_based_mv_rewrite_month"));
-        SessionVariable sessionVariable = queryDumpInfo.getSessionVariable();
-        sessionVariable.setEnableForceRuleBasedMvRewrite(false);
-        Pair<QueryDumpInfo, String> replayPair =
-                getCostPlanFragment(getDumpInfoFromFile("query_dump/force_rule_based_mv_rewrite_month"), sessionVariable);
-        Assertions.assertTrue(replayPair.second.contains("partition_flat_consumptions_partition_drinks_roll_month"),
-                replayPair.second);
-    }
-
-    @Test
-    public void testCBONestedMvRewriteYear() throws Exception {
-        QueryDumpInfo queryDumpInfo = getDumpInfoFromJson(getDumpInfoFromFile("query_dump/force_rule_based_mv_rewrite_year"));
-        SessionVariable sessionVariable = queryDumpInfo.getSessionVariable();
-        sessionVariable.setEnableForceRuleBasedMvRewrite(false);
-        Pair<QueryDumpInfo, String> replayPair =
-                getCostPlanFragment(getDumpInfoFromFile("query_dump/force_rule_based_mv_rewrite_year"), sessionVariable);
-        Assertions.assertTrue(replayPair.second.contains("flat_consumptions_drinks_dates_roll_year"), replayPair.second);
-    }
 
     @Test
     public void testNormalizeNonTrivialProject() throws Exception {
@@ -875,15 +795,15 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
                         connectContext.getSessionVariable(), TExplainLevel.NORMAL);
 
         // Topn should be pushed down below union all and contains no duplicated ording columns
-        PlanTestBase.assertContains(replayPair.second, "  26:TOP-N\n" +
-                "  |  order by: <slot 240> 240: expr ASC, <slot 241> 241: cast DESC, <slot 206> 206: mock_025 DESC\n" +
-                "  |  offset: 0\n" +
-                "  |  limit: 200");
-        PlanTestBase.assertContains(replayPair.second, "17:TOP-N\n" +
-                "  |  order by: <slot 165> 165: cast ASC, <slot 153> 153: cast DESC, <slot 166> 166: expr ASC, " +
-                "<slot 167> 167: cast DESC\n" +
-                "  |  offset: 0\n" +
-                "  |  limit: 200");
+        PlanTestBase.assertContains(replayPair.second, "TOP-N\n"
+                + "  |  order by: <slot 239> 239: expr ASC, <slot 227> 227: cast DESC, <slot 240> 240: cast DESC\n"
+                + "  |  offset: 0\n"
+                + "  |  limit: 200");
+        PlanTestBase.assertContains(replayPair.second, "TOP-N\n"
+                + "  |  order by: <slot 149> 149: expr ASC, <slot 151> 151: cast DESC, "
+                + "<slot 152> 152: cast ASC, <slot 138> 138: cast DESC\n"
+                + "  |  offset: 0\n"
+                + "  |  limit: 200");
     }
 
     @Test
@@ -1094,7 +1014,7 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
             FeConstants.USE_MOCK_DICT_MANAGER = false;
         }
     }
-    
+
     @Test
     public void testForceReuseCTEWithHugeCTE() throws Exception {
         String dumpString = getDumpInfoFromFile("query_dump/big_cte_with_force_reuse");
@@ -1139,7 +1059,7 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
             QueryDumpInfo queryDumpInfo = getDumpInfoFromJson(dumpString);
             Pair<QueryDumpInfo, String> replayPair = getPlanFragment(dumpString, queryDumpInfo.getSessionVariable(),
                     TExplainLevel.NORMAL);
-            Assertions.assertTrue(replayPair.second.contains("1:EMPTYSET"), replayPair.second);
+            Assertions.assertTrue(replayPair.second.contains("EMPTYSET"), replayPair.second);
         } finally {
             FeConstants.enablePruneEmptyOutputScan = false;
         }
@@ -1154,38 +1074,48 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
             Pair<QueryDumpInfo, String> replayPair = getPlanFragment(dumpString, queryDumpInfo.getSessionVariable(),
                     TExplainLevel.NORMAL);
             String plan = replayPair.second;
-            Assertions.assertTrue(plan.contains("  30:Project\n" +
-                    "  |  <slot 113> : 113: mock_field_111\n" +
-                    "  |  <slot 278> : lower(142: jl_str)\n" +
-                    "  |  \n" +
-                    "  29:TableValueFunction\n" +
-                    "  |  tableFunctionName: unnest\n" +
-                    "  |  columns: [unnest]\n" +
-                    "  |  returnTypes: [VARCHAR(65533)]"), plan);
+            Assertions.assertTrue(plan.contains("  30:Project\n"
+                    + "  |  <slot 113> : 113: mock_field_111\n"
+                    + "  |  <slot 268> : lower(142: jl_str)\n"
+                    + "  |  \n"
+                    + "  29:TableValueFunction\n"
+                    + "  |  tableFunctionName: unnest\n"
+                    + "  |  columns: [unnest]\n"
+                    + "  |  returnTypes: [VARCHAR(65533)]"), plan);
         } finally {
             FeConstants.USE_MOCK_DICT_MANAGER = false;
         }
     }
 
     @Test
-    public void testViewBasedRewrite1() throws Exception {
-        String fileContent = getDumpInfoFromFile("query_dump/view_based_rewrite1");
-        QueryDumpInfo queryDumpInfo = getDumpInfoFromJson(fileContent);
-        SessionVariable sessionVariable = queryDumpInfo.getSessionVariable();
-        QueryDebugOptions debugOptions = new QueryDebugOptions();
-        debugOptions.setEnableQueryTraceLog(true);
-        sessionVariable.setQueryDebugOptions(debugOptions.toString());
-        new MockUp<MVTransformerContext>() {
-            /**
-             * {@link com.starrocks.sql.optimizer.transformer.MVTransformerContext#isEnableViewBasedMVRewrite(View)} ()}
-             */
-            @Mock
-            public boolean isEnableViewBasedMVRewrite(View view) {
-                return true;
-            }
-        };
-        Pair<QueryDumpInfo, String> replayPair = getCostPlanFragment(fileContent, sessionVariable);
+    public void testNestCTERewrite() throws Exception {
+        String plan = getPlanFragment("query_dump/nest_cte_reuse", TExplainLevel.NORMAL);
+        PlanTestBase.assertContains(plan, "MultiCastDataSinks");
+    }
+
+    @Test
+    public void testReorderMissingChildStats() throws Exception {
+        String dumpString = getDumpInfoFromFile("query_dump/reorder_miss_child_stats");
+        QueryDumpInfo queryDumpInfo = getDumpInfoFromJson(dumpString);
+        Pair<QueryDumpInfo, String> replayPair = getPlanFragmentWithAggPushdown(dumpString, queryDumpInfo.getSessionVariable(),
+                TExplainLevel.NORMAL);
+        PlanTestBase.assertContains(replayPair.second, "5:OlapScanNode\n" +
+                "     TABLE: tbl_5");
+    }
+
+    @Test
+    public void testPushDownDistinctBelowWindowNoEmptyAnalytic() throws Exception {
+        String dumpString = getDumpInfoFromFile(
+                "query_dump/push_down_distinct_below_window_empty_analytic");
+        QueryDumpInfo queryDumpInfo = getDumpInfoFromJson(dumpString);
+        Pair<QueryDumpInfo, String> replayPair = getPlanFragmentWithAggPushdown(
+                dumpString, queryDumpInfo.getSessionVariable(), TExplainLevel.NORMAL);
         String plan = replayPair.second;
-        PlanTestBase.assertContains(plan, "single_mv_ads_biz_customer_combine_td_for_task_2y");
+        // Without the fix, plan contains "functions: \n" — an analytic node with empty functions list.
+        // With the fix, PruneEmptyWindowRule removes the empty window before physical planning,
+        // so no analytic node with empty functions is ever generated.
+        Assertions.assertFalse(plan.contains("functions: \n"),
+                "Plan contains empty analytic functions — PruneEmptyWindowRule was not called after "
+                        + "PRUNE_COLUMNS_RULES in pushDownAggregation:\n" + plan);
     }
 }

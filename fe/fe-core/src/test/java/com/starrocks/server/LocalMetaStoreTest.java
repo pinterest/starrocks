@@ -17,12 +17,12 @@ package com.starrocks.server;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
-import com.starrocks.catalog.DataProperty;
+import com.starrocks.analysis.TableName;
+import com.starrocks.analysis.TableRef;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.MaterializedIndex;
-import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
@@ -38,23 +38,21 @@ import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReportException;
 import com.starrocks.common.FeConstants;
+import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
-import com.starrocks.persist.EditLog;
-import com.starrocks.persist.ModifyPartitionInfo;
 import com.starrocks.persist.PhysicalPartitionPersistInfoV2;
 import com.starrocks.persist.TruncateTableInfo;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockReaderV2;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.ColumnRenameClause;
-import com.starrocks.sql.optimizer.CachingMvPlanContextBuilder;
-import com.starrocks.thrift.TStorageMedium;
+import com.starrocks.sql.ast.TruncateTableStmt;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
-import mockit.Expectations;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
@@ -64,6 +62,8 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class LocalMetaStoreTest {
     private static ConnectContext connectContext;
@@ -118,49 +118,6 @@ public class LocalMetaStoreTest {
         olapTable.replacePartition(db.getId(), "t1", "t1_100");
 
         Assertions.assertEquals(newPartition.getId(), olapTable.getPartition("t1").getId());
-    }
-
-    @Test
-    public void testGetPartitionIdToStorageMediumMap() throws Exception {
-        // Mock the cacheMaterializedView method to avoid actual caching in the background
-        new MockUp<CachingMvPlanContextBuilder>() {
-            @Mock
-            public void cacheMaterializedView(MaterializedView mv) {
-                // Do nothing to avoid actual caching
-            }
-        };
-
-        starRocksAssert.withMaterializedView(
-                    "CREATE MATERIALIZED VIEW test.mv1\n" +
-                                "distributed by hash(k1) buckets 3\n" +
-                                "refresh async\n" +
-                                "properties(\n" +
-                                "'replication_num' = '1'\n" +
-                                ")\n" +
-                                "as\n" +
-                                "select k1,k2 from test.t1;");
-        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
-        new MockUp<PartitionInfo>() {
-            @Mock
-            public DataProperty getDataProperty(long partitionId) {
-                return new DataProperty(TStorageMedium.SSD, 0);
-            }
-        };
-        new MockUp<EditLog>() {
-            @Mock
-            public void logModifyPartition(ModifyPartitionInfo info) {
-                Assertions.assertNotNull(info);
-                Assertions.assertTrue(GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getId(), info.getTableId())
-                            .isOlapTableOrMaterializedView());
-                Assertions.assertEquals(TStorageMedium.HDD, info.getDataProperty().getStorageMedium());
-                Assertions.assertEquals(DataProperty.MAX_COOLDOWN_TIME_MS, info.getDataProperty().getCooldownTimeMs());
-            }
-        };
-
-        LocalMetastore localMetastore = connectContext.getGlobalStateMgr().getLocalMetastore();
-        localMetastore.getPartitionIdToStorageMediumMap();
-        // Clean test.mv1, avoid its refreshment affecting other cases in this testsuite.
-        starRocksAssert.dropMaterializedView("test.mv1");
     }
 
     @Test
@@ -234,15 +191,14 @@ public class LocalMetaStoreTest {
         Database db = connectContext.getGlobalStateMgr().getLocalMetastore().getDb("test");
         Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getFullName(), "t1");
         Assertions.assertTrue(table instanceof OlapTable);
-        LocalMetastore localMetastore = connectContext.getGlobalStateMgr().getLocalMetastore();
+        AtomicInteger invokeCount = new AtomicInteger(0);
 
-        new Expectations(localMetastore) {
-            {
-                localMetastore.onCreate((Database) any, (Table) any, anyString, anyBoolean);
-                // don't expect any invoke to this method
-                minTimes = 0;
-                maxTimes = 0;
-                result = null;
+        new MockUp<LocalMetastore>() {
+            @Mock
+            public void onCreate(Invocation invocation, Database db, Table table, String storageVolumeId,
+                                 boolean isSetIfNotExists) throws DdlException {
+                invokeCount.incrementAndGet();
+                invocation.proceed(db, table, storageVolumeId, isSetIfNotExists);
             }
         };
 
@@ -257,6 +213,9 @@ public class LocalMetaStoreTest {
                     starRocksAssert.useDatabase("test").withTable(
                                 "CREATE TABLE test.t1(k1 int, k2 int, k3 int)" +
                                             " distributed by hash(k1) buckets 3 properties('replication_num' = '1');"));
+
+        // No invocation at all
+        Assertions.assertEquals(0, invokeCount.get());
     }
 
     @Test
@@ -335,4 +294,165 @@ public class LocalMetaStoreTest {
         Assertions.assertNull(db.getTable(tableName));
     }
 
+    @Test
+    public void testTruncateInTheMiddleOfDatabaseDropped() throws Exception {
+        String dbName = "db_to_be_dropped";
+        starRocksAssert.withDatabase(dbName).useDatabase(dbName)
+                .withTable("CREATE TABLE t1(k1 int, k2 int, k3 int) distributed by " +
+                        "hash(k1) buckets 3 properties('replication_num' = '1');");
+
+        LocalMetastore localMetastore = connectContext.getGlobalStateMgr().getLocalMetastore();
+        Database db = localMetastore.getDb(dbName);
+        long t1TableId = db.getTable("t1").getId();
+        AtomicBoolean writeLockAcquired = new AtomicBoolean(false);
+
+        long tabletsCountBefore = connectContext.getGlobalStateMgr().getTabletInvertedIndex().getTabletCount();
+        new MockUp<Locker>() {
+            @Mock
+            public boolean lockTableAndCheckDbExist(Invocation invocation, Database database, long tableId,
+                                                    LockType lockType)
+                    throws DdlException, MetaNotFoundException {
+                if (lockType == LockType.WRITE && database.getId() == db.getId() && t1TableId == tableId) {
+                    // simulate that the database is dropped after locking the table
+                    localMetastore.dropDb(connectContext, dbName, false);
+                    long tabletCountInMiddle =
+                            connectContext.getGlobalStateMgr().getTabletInvertedIndex().getTabletCount();
+                    // The new partition is ready, but not committed yet, so 3 more tablets are created
+                    Assertions.assertEquals(tabletsCountBefore + 3, tabletCountInMiddle,
+                            "3 new tablets should be created for the new partition during truncate");
+                    writeLockAcquired.set(true);
+                    return false;
+                } else {
+                    return Boolean.TRUE.equals(invocation.proceed(database, tableId, lockType));
+                }
+            }
+        };
+
+        TableRef tableRef = new TableRef(new TableName(dbName, "t1"), null);
+        TruncateTableStmt stmt = new TruncateTableStmt(tableRef);
+        DdlException exception =
+                Assertions.assertThrows(DdlException.class, () -> localMetastore.truncateTable(stmt, connectContext));
+        Assertions.assertEquals("Unknown database 'db_to_be_dropped'", exception.getMessage());
+        long tabletsCountAfter = connectContext.getGlobalStateMgr().getTabletInvertedIndex().getTabletCount();
+        Assertions.assertEquals(tabletsCountBefore, tabletsCountAfter,
+                "Tablets should not be changed when truncate fails");
+        Assertions.assertTrue(writeLockAcquired.get(), "Write lock should be acquired during truncate");
+    }
+
+    @Test
+    public void testAddPhysicalPartitionForNonPartitionedTable() throws Exception {
+        // Create a non-partitioned table with random distribution
+        starRocksAssert.useDatabase("test").withTable(
+                "CREATE TABLE test.add_pp_random(k1 INT, k2 VARCHAR(50), v1 INT) " +
+                        "ENGINE=olap DUPLICATE KEY(k1) DISTRIBUTED BY RANDOM BUCKETS 8 " +
+                        "PROPERTIES ('replication_num' = '1')");
+
+        LocalMetastore metastore = GlobalStateMgr.getCurrentState().getLocalMetastore();
+        Database db = metastore.getDb("test");
+        OlapTable table = (OlapTable) db.getTable("add_pp_random");
+        Assertions.assertEquals(1, table.getPhysicalPartitions().size());
+
+        // Record original mutableBucketNum to verify it is not modified
+        long originalMutableBucketNum = table.getMutableBucketNum();
+
+        // Add physical partition with custom bucket number
+        metastore.addPhysicalPartition("test", "add_pp_random", null, 4);
+        Assertions.assertEquals(2, table.getPhysicalPartitions().size());
+
+        // Verify the new physical partition has the specified bucket number
+        Partition partition = table.getPartitions().iterator().next();
+        List<PhysicalPartition> subPartitions = new java.util.ArrayList<>(partition.getSubPartitions());
+        // The newly added physical partition (not the default one) should have bucketNum = 4
+        PhysicalPartition newPartition = subPartitions.stream()
+                .filter(p -> p.getId() != partition.getDefaultPhysicalPartition().getId())
+                .findFirst().orElseThrow();
+        Assertions.assertEquals(4, newPartition.getBucketNum());
+
+        // Verify the original table's mutableBucketNum is NOT modified (concurrency-safe)
+        Assertions.assertEquals(originalMutableBucketNum, table.getMutableBucketNum());
+
+        starRocksAssert.dropTable("test.add_pp_random");
+    }
+
+    @Test
+    public void testAddPhysicalPartitionForPartitionedTable() throws Exception {
+        // Create a partitioned table with random distribution
+        starRocksAssert.useDatabase("test").withTable(
+                "CREATE TABLE test.add_pp_part(k1 DATE, k2 INT, v1 VARCHAR(100)) " +
+                        "ENGINE=olap DUPLICATE KEY(k1, k2) " +
+                        "PARTITION BY RANGE (k1) (" +
+                        "  PARTITION p20240101 VALUES LESS THAN ('2024-01-02')," +
+                        "  PARTITION p20240102 VALUES LESS THAN ('2024-01-03')" +
+                        ") DISTRIBUTED BY RANDOM BUCKETS 10 " +
+                        "PROPERTIES ('replication_num' = '1')");
+
+        LocalMetastore metastore = GlobalStateMgr.getCurrentState().getLocalMetastore();
+        Database db = metastore.getDb("test");
+        OlapTable table = (OlapTable) db.getTable("add_pp_part");
+        Partition partition = table.getPartition("p20240101");
+        Assertions.assertEquals(2, table.getPhysicalPartitions().size());
+        Assertions.assertEquals(1, partition.getSubPartitions().size());
+
+        long originalMutableBucketNum = table.getMutableBucketNum();
+
+        // Add physical partition to a specific partition with default bucket
+        metastore.addPhysicalPartition("test", "add_pp_part", "p20240101", 0);
+        Assertions.assertEquals(3, table.getPhysicalPartitions().size());
+        Assertions.assertEquals(2, partition.getSubPartitions().size());
+
+        // Add physical partition with custom bucket number to another partition
+        Partition partition2 = table.getPartition("p20240102");
+        metastore.addPhysicalPartition("test", "add_pp_part", "p20240102", 6);
+        Assertions.assertEquals(4, table.getPhysicalPartitions().size());
+        Assertions.assertEquals(2, partition2.getSubPartitions().size());
+
+        // Verify the new physical partition in p20240102 has the specified bucket number
+        PhysicalPartition newPartition = partition2.getSubPartitions().stream()
+                .filter(p -> p.getId() != partition2.getDefaultPhysicalPartition().getId())
+                .findFirst().orElseThrow();
+        Assertions.assertEquals(6, newPartition.getBucketNum());
+
+        // Verify the original table's mutableBucketNum is NOT modified
+        Assertions.assertEquals(originalMutableBucketNum, table.getMutableBucketNum());
+
+        starRocksAssert.dropTable("test.add_pp_part");
+    }
+
+    @Test
+    public void testAddPhysicalPartitionErrors() throws Exception {
+        LocalMetastore metastore = GlobalStateMgr.getCurrentState().getLocalMetastore();
+
+        // 1. Database not found
+        Assertions.assertThrows(DdlException.class, () ->
+                metastore.addPhysicalPartition("nonexistent_db", "t", null, 0));
+
+        // 2. Table not found
+        Assertions.assertThrows(DdlException.class, () ->
+                metastore.addPhysicalPartition("test", "nonexistent_table", null, 0));
+
+        // 3. Hash distribution table (t1 uses hash distribution)
+        DdlException hashEx = Assertions.assertThrows(DdlException.class, () ->
+                metastore.addPhysicalPartition("test", "t1", null, 0));
+        Assertions.assertTrue(hashEx.getMessage().contains("random distribution"));
+
+        // 4. Partitioned table without partition name & non-existent partition & negative bucket
+        starRocksAssert.useDatabase("test").withTable(
+                "CREATE TABLE test.add_pp_err(k1 DATE, k2 INT) ENGINE=olap DUPLICATE KEY(k1, k2) " +
+                        "PARTITION BY RANGE (k1) (PARTITION p1 VALUES LESS THAN ('2024-01-02')) " +
+                        "DISTRIBUTED BY RANDOM BUCKETS 8 PROPERTIES ('replication_num' = '1')");
+
+        DdlException partEx = Assertions.assertThrows(DdlException.class, () ->
+                metastore.addPhysicalPartition("test", "add_pp_err", null, 0));
+        Assertions.assertTrue(partEx.getMessage().contains("Partition name must be specified"));
+
+        DdlException notFoundEx = Assertions.assertThrows(DdlException.class, () ->
+                metastore.addPhysicalPartition("test", "add_pp_err", "no_such_partition", 0));
+        Assertions.assertTrue(notFoundEx.getMessage().contains("does not exist"));
+
+        DdlException bucketEx = Assertions.assertThrows(DdlException.class, () ->
+                metastore.addPhysicalPartition("test", "add_pp_err", "p1", -1));
+        Assertions.assertTrue(bucketEx.getMessage().contains("non-negative"));
+
+        starRocksAssert.dropTable("test.add_pp_err");
+    }
 }

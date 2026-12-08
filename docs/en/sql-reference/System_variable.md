@@ -5,6 +5,8 @@ keywords: ['session variable']
 
 # System variables
 
+import VariableWarehouse from '../_assets/commonMarkdown/variable_warehouse.mdx'
+
 StarRocks provides many system variables that can be set and modified to suit your requirements. This section describes the variables supported by StarRocks. You can view the settings of these variables by running the [SHOW VARIABLES](sql-statements/cluster-management/config_vars/SHOW_VARIABLES.md) command on your MySQL client. You can also use the [SET](sql-statements/cluster-management/config_vars/SET.md) command to dynamically set or modify variables. You can make these variables take effect globally on the entire system, only in the current session, or only in a single query statement.
 
 The variables in StarRocks refer to the variable sets in MySQL, but **some variables are only compatible with the MySQL client protocol and do not function on the MySQL database**.
@@ -67,6 +69,8 @@ The following variables only take effect globally. They cannot take effect for a
 * activate_all_roles_on_login
 * character_set_database
 * default_rowset_type
+* enable_reduce_cast_varchar_expr_sync_type
+* enable_reduce_cast_varchar_length_inheritance
 * enable_query_queue_select
 * enable_query_queue_statistic
 * enable_query_queue_load
@@ -305,6 +309,14 @@ Used for MySQL client compatibility. No practical usage.
 * **Default**: true
 * **Introduced in**: v3.5.5, v4.0.1
 
+### enable_cache_udaf
+
+* **Description**: When set to `true`, enables in-memory caching of the class-level Java UDAF initialization (class loading, method introspection, and batch-update stub generation). The cache is populated on first use and reused across all aggregator/analytor instances within the same BE process, eliminating the repeated per-instance initialization overhead that is otherwise proportional to pipeline DOP. Caching only applies to UDAFs and window functions that were created with `"isolation" = "shared"`. Functions created with `"isolation" = "private"` always go through the uncached path regardless of this setting. Default is `false`; enable after verifying that shared-isolation UDAFs are safe to share their class-level state across concurrent queries. The runtime profile exposes `UdafCacheHitCount`, `UdafCachePopulateCount`, and `UdafLoadTime` counters to observe cache behavior.
+* **Scope**: Session
+* **Default**: `false`
+* **Data Type**: boolean
+* **Introduced in**: v3.5.0
+
 ### enable_parquet_reader_bloom_filter
 
 * **Description**: Whether to enable the bloom filter of Parquet file to improve performance. `true` indicates enabling the bloom filter, and `false` indicates disabling it. You can also control this behavior on system level using the BE configuration `parquet_reader_bloom_filter_enable`. Bloom filters in Parquet are maintained **at the column level within each row group**. If a Parquet file contains bloom filters for certain columns, queries can use predicates on those columns to efficiently skip row groups.
@@ -426,14 +438,6 @@ Used for MySQL client compatibility. No practical usage.
 * **Default**: false
 * **Introduced in**: v3.4.0
 
-<!--
-### enable_collect_table_level_scan_stats (Invisible to users)
-
-This variable is introduced to solve compatibility issues.
-
-Default value: `true`.
--->
-
 ### enable_datacache_async_populate_mode
 
 * **Description**: Whether to populate the data cache in asynchronous mode. By default, the system uses the synchronous mode to populate data cache, that is, populating the cache while querying data.
@@ -461,16 +465,49 @@ Default value: `true`.
 * **Default**: true
 * **Introduced in**: v3.3.0
 
+### enable_group_execution
+
+* **Description**: Whether to enable Colocate Group Execution. Colocate Group Execution is an execution pattern that leverages physical data partitioning, where a fixed number of threads sequentially process their respective data ranges to enhance locality and throughput. Enabling this feature can reduce memory usage.
+* **Default**: true
+* **Introduced in**: v3.3
+
 ### enable_group_level_query_queue (global)
 
 * **Description**: Whether to enable resource group-level [query queue](../administration/management/resource_management/query_queues.md).
 * **Default**: false, which means this feature is disabled.
 * **Introduced in**: v3.1.4
 
+### enable_insert_partial_update
+
+* **Description**: Whether to enable Partial Update for INSERT statements on Primary Key tables. When this item is set to `true` (default), if an INSERT statement specifies only a subset of columns (fewer than the number of all non-generated columns in the table), the system performs a Partial Update to update only the specified columns while preserving existing values in other columns. When set to `false`, the system uses default values for unspecified columns instead of preserving existing values. This feature is particularly useful for updating specific columns in Primary Key tables without affecting other column values.
+* **Default**: true
+* **Introduced in**: v3.3.20, v3.4.9, v3.5.8, v4.0.2
+
 ### enable_iceberg_metadata_cache
 
 * **Description**: Whether to cache pointers and partition names for Iceberg tables. From v3.2.1 to v3.2.3, this parameter is set to `true` by default, regardless of what metastore service is used. In v3.2.4 and later, if the Iceberg cluster uses AWS Glue as metastore, this parameter still defaults to `true`. However, if the Iceberg cluster uses other metastore service such as Hive metastore, this parameter defaults to `false`.
 * **Introduced in**: v3.2.1
+
+### max_unknown_string_meta_length (global)
+
+* **Description**: Fallback length for string columns in query result metadata when the max length is unknown. Clients that rely on the metadata may return empty values or truncation if the reported length is smaller than actual values. Valid range is `1` to `1048576`.
+* **Default**: 64
+* **Data Type**: int
+* **Introduced in**: v3.5.13
+
+### enable_reduce_cast_varchar_length_inheritance (global)
+
+* **Description**: Whether to preserve the target `VARCHAR(N)` length when `ReduceCastRule` eliminates a same-type `VARCHAR -> VARCHAR` cast. Enable this variable to keep prepare and execute result-set metadata consistent for statements such as `CAST(col AS VARCHAR(N))`.
+* **Default**: false
+* **Data Type**: Boolean
+* **Introduced in**: v3.5.16
+
+### enable_reduce_cast_varchar_expr_sync_type (global)
+
+* **Description**: Whether to synchronize the reused planner `Expr` type and origin type with the rewritten `VARCHAR(N)` type after `ReduceCastRule` eliminates a same-type `VARCHAR -> VARCHAR` cast.
+* **Default**: true
+* **Data Type**: Boolean
+* **Introduced in**: v3.5.16
 
 ### enable_metadata_profile
 
@@ -492,6 +529,18 @@ Default value: `true`.
 * **Description**: Whether to obtain column statistics, such as `min`, `max`, `null count`, `row size`, and `ndv` (if a puffin file exists). When this item is set to `false`, only the row count information will be collected.
 * **Default**: false
 * **Introduced in**: v3.4
+
+### enable_parallel_merge
+
+* **Description**: Whether to enable parallel merge for sorting. When this feature is enabled, the merge phase of sorting will utilize multiple threads for merge operations.
+* **Default**: true
+* **Introduced in**: v3.3
+
+### enable_per_bucket_optimize
+
+* **Description**: Whether to enable bucketed computation. When this feature is enabled, stage-one aggregation can be computed in bucketed order, reducing memory usage.
+* **Default**: true
+* **Introduced in**: v3.0
 
 ### metadata_collect_query_timeout
 
@@ -584,7 +633,7 @@ Default value: `true`.
 
   In scenarios where the table to query has a large number of tablets, this feature significantly improves query performance because the meta information and data of the tablet can be cached in memory more quickly.
 
-  However, if there are some hotspot tablets, this feature may degrade the query performance because it directs the queries to the same BE, making it unable to fully use the resources of multiple BEs in high-concurrency scenarios.
+  However, if there are some hotspot tablets, this feature may degrade the query performance because it directs the queries to the same BE, making it unable to fully use the resources of multiple BEs in high concurrency scenarios.
 
 * **Default**: false, which means the system selects a replica for each query.
 * **Introduced in**: v2.5.6, v3.0.8, v3.1.4, and v3.2.0.
@@ -709,7 +758,7 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 
 * **Default**: true
 * **Type**: Boolean
-* **Description**: Whether to enable query-trigger ANALYZE tasks.
+* **Description**: Whether to enable query-trigger ANALYZE tasks on tables under external catalogs.
 * **Introduced in**: v3.4.0
 
 ### event_scheduler
@@ -756,6 +805,18 @@ The commands affected by this variable are as follows:
 * **Unit**: Characters
 * **Data type**: Long
 
+### group_execution_max_groups
+
+* **Description**: Maximum number of groups allowed for Group Execution. It is used to limit the granularity of splitting, preventing excessive scheduling overhead caused by an excessive number of groups.
+* **Default**: 128
+* **Introduced in**: v3.3
+
+### group_execution_min_scan_rows
+
+* **Description**: Minimum number of rows processed per group for Group Execution.
+* **Default**: 5000000
+* **Introduced in**: v3.3
+
 ### hash_join_push_down_right_table
 
 * **Description**: Used to control whether the data of the left table can be filtered by using the filter condition against the right table in the Join query. If so, it can reduce the amount of data that needs to be processed during the query.
@@ -768,6 +829,12 @@ Used for MySQL client compatibility. No practical usage.
 ### interactive_timeout
 
 Used for MySQL client compatibility. No practical usage.
+
+### interpolate_passthrough
+
+* **Description**: Whether to add local-exchange-passthrough for certain operators. Currently supported operators include streaming aggregates, etc. Adding local-exchange can mitigate the impact of data skew on computation, but will slightly increase memory usage. 
+* **Default**: true
+* **Introduced in**: v3.2
 
 ### io_tasks_per_scan_operator
 
@@ -834,16 +901,6 @@ Used for MySQL client compatibility. No practical usage. Table names in StarRock
   * `true` (Default): Enable low cardinality optimization on data lake queries.
   * `false`: Disable low cardinality optimization on data lake queries.
 * **Introduced in**: v3.5.0
-
-<!--
-### always_collect_low_card_dict_on_lake
-
-* **Default**: false
-* **Type**: Boolean
-* **Unit**: -
-* **Description**: Whether to collect low cardinality information via statistics.
-* **Introduced in**: v3.5.0
--->
 
 ### materialized_view_rewrite_mode (v3.2 and later)
 
@@ -914,6 +971,15 @@ A query plan typically produces a set of scan ranges. This data is distributed a
 
 The number of scan instances determines the number of other execution nodes in the upper level, such as aggregation nodes and join nodes. Therefore, it increases the concurrency of the entire query plan execution. Modifying this variable will help  improve efficiency, but larger values will consume more machine resources, such as CPU, memory, and disk IO.
 
+### parallel_merge_late_materialization_mode
+
+* **Description**: The late materialization mode of parallel merge for sorting. Valid values:
+  * `AUTO`
+  * `ALWAYS`
+  * `NEVER`
+* **Default**: `AUTO`
+* **Introduced in**: v3.3
+
 ### partial_update_mode
 
 * **Description**: Used to control the mode of partial updates. Valid values:
@@ -928,14 +994,6 @@ The number of scan instances determines the number of other execution nodes in t
 ### performance_schema (global)
 
 Used for compatibility with MySQL JDBC versions 8.0.16 and above. No practical usage.
-
-### prefer_compute_node
-
-* **Description**: Specifies whether the FEs distribute query execution plans to CN nodes. Valid values:
-  * `true`: indicates that the FEs distribute query execution plans to CN nodes.
-  * `false`: indicates that the FEs do not distribute query execution plans to CN nodes.
-* **Default**: false
-* **Introduced in**: v2.4
 
 ### pipeline_dop
 
@@ -1191,16 +1249,6 @@ Used to set the time zone of the current session. The time zone can affect the r
 
 Used for MySQL client compatibility. No practical usage. The alias is `transaction_isolation`.
 
-### use_compute_nodes
-
-* **Description**: The maximum number of CN nodes that can be used. This variable is valid when `prefer_compute_node=true`. Valid values:
-
-  * `-1`: indicates that all CN nodes are used.
-  * `0`: indicates that no CN nodes are used.
-* **Default**: -1
-* **Data type**: Int
-* **Introduced in**: v2.4
-
 ### use_v2_rollup
 
 Used to control the query to fetch data using the rollup index of the segment v2 storage format. This variable is used for validation when going online with segment v2. It is not recommended for other cases.
@@ -1271,3 +1319,5 @@ The StarRocks version. Cannot be changed.
 * **Description**: Whether to enable Compaction for small files from Spilling. When this feature is enabled, it reduces memory usage for aggregation and sorting.
 * **Default**: true
 * **Introduced in**: v3.4
+
+<VariableWarehouse />

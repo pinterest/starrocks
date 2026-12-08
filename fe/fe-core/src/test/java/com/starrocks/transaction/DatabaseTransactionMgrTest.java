@@ -56,6 +56,7 @@ import com.starrocks.common.util.StringUtils;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
+import com.starrocks.lake.compaction.CompactionMgr;
 import com.starrocks.load.routineload.RLTaskTxnCommitAttachment;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.replication.ReplicationTxnCommitAttachment;
@@ -74,10 +75,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -328,6 +331,47 @@ public class DatabaseTransactionMgrTest {
     }
 
     @Test
+    public void testLakeCompactionTxnRemovesStartupMapOnVisible() throws StarRocksException {
+        // Use the real GlobalStateMgr in tests so that GlobalStateMgr.getCurrentState() works as expected.
+        FakeGlobalStateMgr.setGlobalStateMgr(masterGlobalStateMgr);
+        CompactionMgr compactionMgr = masterGlobalStateMgr.getCompactionMgr();
+        @SuppressWarnings("unchecked")
+        Map<Long, Long> startupActiveMap =
+                Deencapsulation.getField(compactionMgr, "remainedActiveCompactionTxnWhenStart");
+        DatabaseTransactionMgr masterDbTransMgr =
+                masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+
+        TransactionState.TxnCoordinator feTransactionSource =
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, "fe1");
+        long tableId = GlobalStateMgrTestUtil.testTableId1;
+        long txnId = 123456L;
+        TransactionState txnState = new TransactionState(
+                GlobalStateMgrTestUtil.testDbId1,
+                Lists.newArrayList(tableId),
+                txnId,
+                "test_lake_compaction_txn_single",
+                null,
+                TransactionState.LoadJobSourceType.LAKE_COMPACTION,
+                feTransactionSource,
+                -1L,
+                Config.lake_compaction_default_timeout_second * 1000L);
+
+        // Register txn as running in db transaction manager.
+        Deencapsulation.invoke(masterDbTransMgr, "unprotectUpsertTransactionState", txnState);
+
+        // Simulate that this txn was active when FE restarted.
+        startupActiveMap.put(txnId, tableId);
+        Assertions.assertTrue(startupActiveMap.containsKey(txnId));
+
+        // Simulate the txn becoming VISIBLE and being replayed/applied.
+        txnState.setTransactionStatus(TransactionStatus.VISIBLE);
+        Deencapsulation.invoke(masterDbTransMgr, "unprotectUpsertTransactionState", txnState);
+
+        // The startup active compaction map should be cleaned for this lake compaction txn.
+        Assertions.assertFalse(startupActiveMap.containsKey(txnId));
+    }
+
+    @Test
     public void testNormal() throws StarRocksException {
         DatabaseTransactionMgr masterDbTransMgr =
                 masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
@@ -435,6 +479,31 @@ public class DatabaseTransactionMgrTest {
         masterDbTransMgr.finishTransaction(txnId, null, 0);
         assertEquals(TransactionStatus.VISIBLE, masterDbTransMgr.getTxnState(txnId).getStatus());
     }
+
+    @Test
+    public void getMaxCommittedTxnPendingPublishMsTest() throws StarRocksException {
+        DatabaseTransactionMgr masterDbTransMgr =
+                masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+
+        // setUp() seeds several committed transactions; the metric reports the pending-publish time of the oldest one.
+        // getCommittedTxnList() is sorted ascending by commit time, so the first entry is the oldest.
+        List<TransactionState> committedTxns = masterDbTransMgr.getCommittedTxnList();
+        Assertions.assertFalse(committedTxns.isEmpty());
+        long oldestCommitTime = committedTxns.get(0).getCommitTime();
+
+        // pending-publish time is measured from the oldest commit time; use a fixed "now" for a deterministic assertion
+        assertEquals(5000L, masterDbTransMgr.getMaxCommittedTxnPendingPublishMs(oldestCommitTime + 5000L));
+        // a "now" earlier than the commit time must be clamped to 0, never negative
+        assertEquals(0L, masterDbTransMgr.getMaxCommittedTxnPendingPublishMs(oldestCommitTime - 1000L));
+
+        // once every committed transaction becomes visible, nothing is sitting in committed status
+        for (TransactionState txn : committedTxns) {
+            masterDbTransMgr.finishTransaction(txn.getTransactionId(), null, 0);
+        }
+        Assertions.assertTrue(masterDbTransMgr.getCommittedTxnList().isEmpty());
+        assertEquals(0L, masterDbTransMgr.getMaxCommittedTxnPendingPublishMs(System.currentTimeMillis()));
+    }
+
     @Test
     public void testAbortTransactionWithNotFoundException() throws StarRocksException {
         DatabaseTransactionMgr masterDbTransMgr =
@@ -792,5 +861,184 @@ public class DatabaseTransactionMgrTest {
                 () -> masterTransMgr.finishTransaction(GlobalStateMgrTestUtil.testDbId1, transactionId, null, 1000L));
         assertEquals(TransactionStatus.VISIBLE, txnState.getTransactionStatus());
         lockThread.join();
+    }
+
+    @Test
+    public void testFinishTransactionBatchPersistVisibleStateBeforeAfterVisible() throws StarRocksException {
+        FakeGlobalStateMgr.setGlobalStateMgr(masterGlobalStateMgr);
+        DatabaseTransactionMgr masterDbTransMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        List<TransactionState> states = getDefaultBatchTxnStates(masterDbTransMgr);
+
+        new MockUp<Table>() {
+            @Mock
+            public boolean isCloudNativeTableOrMaterializedView() {
+                return true;
+            }
+        };
+
+        class InspectPersistedBatch extends TransactionStateBatch {
+            private boolean persistedWhenAfterVisible = false;
+
+            InspectPersistedBatch(List<TransactionState> transactionStates) {
+                super(transactionStates);
+            }
+
+            @Override
+            public void afterVisible(TransactionStatus transactionStatus, boolean txnOperated) {
+                long txnId = getTransactionStates().get(0).getTransactionId();
+                persistedWhenAfterVisible = fakeEditLog.getTransaction(txnId) != null;
+                super.afterVisible(transactionStatus, txnOperated);
+            }
+
+            boolean isPersistedWhenAfterVisible() {
+                return persistedWhenAfterVisible;
+            }
+        }
+
+        InspectPersistedBatch stateBatch = new InspectPersistedBatch(states);
+        masterTransMgr.finishTransactionBatch(GlobalStateMgrTestUtil.testDbId1, stateBatch, null);
+        assertTrue(stateBatch.isPersistedWhenAfterVisible());
+    }
+
+    @Test
+    public void testFinishTransactionBatchSwallowsBatchAfterVisibleException() throws StarRocksException {
+        FakeGlobalStateMgr.setGlobalStateMgr(masterGlobalStateMgr);
+        DatabaseTransactionMgr masterDbTransMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        List<TransactionState> states = getDefaultBatchTxnStates(masterDbTransMgr);
+
+        new MockUp<Table>() {
+            @Mock
+            public boolean isCloudNativeTableOrMaterializedView() {
+                return true;
+            }
+        };
+
+        class ThrowingBatch extends TransactionStateBatch {
+            ThrowingBatch(List<TransactionState> transactionStates) {
+                super(transactionStates);
+            }
+
+            @Override
+            public void afterVisible(TransactionStatus transactionStatus, boolean txnOperated) {
+                throw new RuntimeException("mock afterVisible failure");
+            }
+        }
+
+        TransactionStateBatch stateBatch = new ThrowingBatch(states);
+        Assertions.assertDoesNotThrow(
+                () -> masterTransMgr.finishTransactionBatch(GlobalStateMgrTestUtil.testDbId1, stateBatch, null));
+        for (TransactionState state : states) {
+            assertEquals(TransactionStatus.VISIBLE, state.getTransactionStatus());
+            assertNotNull(fakeEditLog.getTransaction(state.getTransactionId()));
+        }
+    }
+
+    @Test
+    public void testFinishTransactionBatchAfterVisibleCallbackFailureIsolation() throws StarRocksException {
+        FakeGlobalStateMgr.setGlobalStateMgr(masterGlobalStateMgr);
+        DatabaseTransactionMgr masterDbTransMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        List<TransactionState> states = getDefaultBatchTxnStates(masterDbTransMgr);
+        AtomicInteger callbackInvokeCount = new AtomicInteger(0);
+
+        long failedCallbackId = 90001L;
+        long normalCallbackId = 90002L;
+        states.get(0).addCallbackId(failedCallbackId);
+        states.get(1).addCallbackId(normalCallbackId);
+        masterTransMgr.getCallbackFactory().addCallback(
+                new TestTxnStateChangeCallback(failedCallbackId, true, callbackInvokeCount));
+        masterTransMgr.getCallbackFactory().addCallback(
+                new TestTxnStateChangeCallback(normalCallbackId, false, callbackInvokeCount));
+
+        new MockUp<Table>() {
+            @Mock
+            public boolean isCloudNativeTableOrMaterializedView() {
+                return true;
+            }
+        };
+
+        TransactionStateBatch stateBatch = new TransactionStateBatch(states);
+        Assertions.assertDoesNotThrow(
+                () -> masterTransMgr.finishTransactionBatch(GlobalStateMgrTestUtil.testDbId1, stateBatch, null));
+
+        assertEquals(2, callbackInvokeCount.get());
+        for (TransactionState state : states) {
+            assertEquals(TransactionStatus.VISIBLE, state.getTransactionStatus());
+        }
+    }
+
+    private List<TransactionState> getDefaultBatchTxnStates(DatabaseTransactionMgr masterDbTransMgr) {
+        long txnId6 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable6);
+        TransactionState transactionState6 = masterDbTransMgr.getTransactionState(txnId6);
+        long txnId7 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable7);
+        TransactionState transactionState7 = masterDbTransMgr.getTransactionState(txnId7);
+        long txnId8 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable8);
+        TransactionState transactionState8 = masterDbTransMgr.getTransactionState(txnId8);
+        return Lists.newArrayList(transactionState6, transactionState7, transactionState8);
+    }
+
+    private static class TestTxnStateChangeCallback implements TxnStateChangeCallback {
+        private final long id;
+        private final boolean throwInAfterVisible;
+        private final AtomicInteger callbackInvokeCount;
+
+        private TestTxnStateChangeCallback(long id, boolean throwInAfterVisible, AtomicInteger callbackInvokeCount) {
+            this.id = id;
+            this.throwInAfterVisible = throwInAfterVisible;
+            this.callbackInvokeCount = callbackInvokeCount;
+        }
+
+        @Override
+        public long getId() {
+            return id;
+        }
+
+        @Override
+        public void beforeCommitted(TransactionState txnState) throws TransactionException {
+        }
+
+        @Override
+        public void beforeAborted(TransactionState txnState) throws TransactionException {
+        }
+
+        @Override
+        public void afterCommitted(TransactionState txnState, boolean txnOperated) throws StarRocksException {
+        }
+
+        @Override
+        public void replayOnCommitted(TransactionState txnState) {
+        }
+
+        @Override
+        public void afterAborted(TransactionState txnState, boolean txnOperated, String txnStatusChangeReason)
+                throws StarRocksException {
+        }
+
+        @Override
+        public void replayOnAborted(TransactionState txnState) {
+        }
+
+        @Override
+        public void afterVisible(TransactionState txnState, boolean txnOperated) {
+            callbackInvokeCount.incrementAndGet();
+            if (throwInAfterVisible) {
+                throw new RuntimeException("mock callback failure");
+            }
+        }
+
+        @Override
+        public void replayOnVisible(TransactionState txnState) {
+        }
+
+        @Override
+        public void beforePrepared(TransactionState txnState) throws TransactionException {
+        }
+
+        @Override
+        public void afterPrepared(TransactionState txnState, boolean txnOperated) throws StarRocksException {
+        }
+
+        @Override
+        public void replayOnPrepared(TransactionState txnState) {
+        }
     }
 }

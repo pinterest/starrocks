@@ -144,7 +144,20 @@ struct AggFunctionTypes {
     bool is_always_nullable_result = false;
 
     template <bool UseIntermediateAsOutput>
-    bool is_result_nullable() const;
+    bool is_result_nullable() const {
+        if constexpr (UseIntermediateAsOutput) {
+            // If using intermediate results as output, no output will be generated and only the input will be serialized.
+            // Therefore, only judge whether the input is nullable to decide whether to serialize null data.
+            return has_nullable_child;
+        } else {
+            // `is_nullable` means whether the output MAY be nullable. It will be false only when the output is always non-nullable.
+            // Therefore, we need to decide whether the output is really nullable case by case:
+            // 1. Same as input: `has_nullable_child` = `has_nullable_child && is_nullable(true)`.
+            // 2. Always non-nullable: `false` = `has_nullable_child && is_nullable(false)`, eg. count, count distinct, and bitmap_union_int.
+            // 3. Always nullable: `is_always_nullable_result`.
+            return (has_nullable_child && is_nullable) || is_always_nullable_result;
+        }
+    }
     bool use_nullable_fn(bool use_intermediate_as_output) const;
 };
 
@@ -209,6 +222,14 @@ static const int STREAMING_HT_MIN_REDUCTION_SIZE =
 struct LimitedMemAggState {
     size_t limited_memory_size{};
     bool has_limited(const Aggregator& aggregator) const;
+
+    // Compute the LIMITED_MEM budget as min(memory_usage, cap), floored at 1. Both streaming
+    // pre-agg sinks cap by config::streaming_agg_limited_memory_size. The floor is essential:
+    // set_execute_mode() latches this budget exactly once (enter_low_memory_mode() is a
+    // one-shot latch) and has_limited() tests `limited_memory_size > 0 && ...`, so a 0 budget
+    // would make has_limited() permanently false, silently degrading LIMITED_MEM back to AUTO
+    // with no memory cap and reintroducing the streaming pre-aggregation OOM.
+    static size_t clamp_budget(int64_t memory_usage, int64_t cap);
 };
 
 using AggregatorPtr = std::shared_ptr<Aggregator>;
@@ -663,6 +684,13 @@ inline AggDataPtr AllocateState<HashMapWithKey>::operator()(std::nullptr_t) {
 
 inline bool LimitedMemAggState::has_limited(const Aggregator& aggregator) const {
     return limited_memory_size > 0 && aggregator.memory_usage() >= limited_memory_size;
+}
+
+inline size_t LimitedMemAggState::clamp_budget(int64_t memory_usage, int64_t cap) {
+    if (memory_usage > cap) {
+        return cap;
+    }
+    return memory_usage > 0 ? static_cast<size_t>(memory_usage) : 1;
 }
 
 template <class T>

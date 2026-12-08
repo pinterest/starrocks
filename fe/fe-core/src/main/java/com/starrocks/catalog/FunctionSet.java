@@ -571,6 +571,7 @@ public class FunctionSet {
                     .addAll(Type.FLOAT_TYPES)
                     .addAll(Type.DECIMAL_TYPES)
                     .addAll(Type.STRING_TYPES)
+                    .add(Type.VARBINARY)
                     .add(Type.DATE)
                     .add(Type.DATETIME)
                     .add(Type.DECIMALV2)
@@ -642,6 +643,7 @@ public class FunctionSet {
                     .add(FunctionSet.EXCHANGE_BYTES)
                     .add(FunctionSet.EXCHANGE_SPEED)
                     .add(FunctionSet.FIELD)
+                    .add(FunctionSet.SPLIT_PART)
                     .build();
 
     public static final Set<String> DECIMAL_ROUND_FUNCTIONS =
@@ -829,8 +831,8 @@ public class FunctionSet {
                 || functionName.equalsIgnoreCase(LEAD)
                 || functionName.equalsIgnoreCase(LAG)
                 || functionName.equalsIgnoreCase(APPROX_TOP_K)) {
-            final ScalarType descArgType = (ScalarType) descArgTypes[0];
-            final ScalarType candidateArgType = (ScalarType) candidateArgTypes[0];
+            final Type descArgType = descArgTypes[0];
+            final Type candidateArgType = candidateArgTypes[0];
             if (functionName.equalsIgnoreCase(LEAD) ||
                     functionName.equalsIgnoreCase(LAG) ||
                     functionName.equalsIgnoreCase(APPROX_TOP_K)) {
@@ -996,6 +998,11 @@ public class FunctionSet {
         fn.setIsNullable(!alwaysReturnNonNullableFunctions.contains(fn.functionName()));
         List<Function> fns = vectorizedFunctions.computeIfAbsent(fn.functionName(), k -> Lists.newArrayList());
         fns.add(fn);
+    }
+
+    public boolean isAggregateFunction(String functionName) {
+        List<Function> fns = vectorizedFunctions.getOrDefault(functionName, Collections.EMPTY_LIST);
+        return !fns.isEmpty() && fns.get(0) instanceof AggregateFunction;
     }
 
     // for vectorized engine

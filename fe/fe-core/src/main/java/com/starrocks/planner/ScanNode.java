@@ -130,6 +130,13 @@ public abstract class ScanNode extends PlanNode {
     }
 
     /**
+     * Hook for subclasses that hold external resources (scan range sources, iterators, etc.)
+     * to release them when query finishes/cancels. Default no-op.
+     */
+    public void clear() {
+    }
+
+    /**
      * cast expr to SlotDescriptor type
      */
     protected Expr castToSlot(SlotDescriptor slotDesc, Expr expr) throws StarRocksException {
@@ -222,5 +229,9 @@ public abstract class ScanNode extends PlanNode {
             output.append("\n");
         }
         return output.toString();
+    }
+
+    public void prepareRetry() {
+        // default no-op: subclasses that maintain streaming scan state should override
     }
 }

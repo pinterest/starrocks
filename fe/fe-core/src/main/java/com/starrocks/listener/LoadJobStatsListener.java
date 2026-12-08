@@ -17,7 +17,6 @@ package com.starrocks.listener;
 
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.Table;
-import com.starrocks.common.Config;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.qe.DmlType;
 import com.starrocks.server.GlobalStateMgr;
@@ -55,7 +54,7 @@ public class LoadJobStatsListener implements LoadJobListener {
     public void onDMLStmtJobTransactionFinish(TransactionState transactionState, Database db, Table table,
                                               DmlType dmlType) {
         if (dmlType != DmlType.INSERT_OVERWRITE && needTrigger()) {
-            StatisticUtils.triggerCollectionOnFirstLoad(transactionState, db, table, true, true);
+            StatisticUtils.triggerCollectionOnFirstLoad(transactionState, db, table, true, true, dmlType);
         }
     }
 
@@ -81,9 +80,6 @@ public class LoadJobStatsListener implements LoadJobListener {
     }
 
     private void onTransactionFinish(TransactionState transactionState, boolean sync) {
-        if (!Config.enable_statistic_collect_on_first_load) {
-            return;
-        }
         if (!needTrigger()) {
             return;
         }
@@ -110,7 +106,8 @@ public class LoadJobStatsListener implements LoadJobListener {
                     .collect(Collectors.toList());
             for (Table table : tables) {
                 // stream load and broker load do not need lock
-                StatisticUtils.triggerCollectionOnFirstLoad(transactionState, db, table, sync, false);
+                StatisticUtils.triggerCollectionOnFirstLoad(transactionState, db, table, sync, false,
+                        DmlType.INSERT_INTO);
             }
         } catch (Exception t) {
             LOG.warn("refresh mv after publish version failed:", DebugUtil.getStackTrace(t));

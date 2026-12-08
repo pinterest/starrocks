@@ -16,6 +16,7 @@ package com.starrocks.analysis;
 
 import com.google.common.base.Joiner;
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.BaseTableInfo;
 import com.starrocks.catalog.ColocateTableIndex;
@@ -23,8 +24,10 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.ExpressionRangePartitionInfo;
+import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.KeysType;
+import com.starrocks.catalog.LightWeightIcebergTable;
 import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
@@ -37,12 +40,12 @@ import com.starrocks.catalog.TableProperty;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.catalog.Type;
 import com.starrocks.catalog.mv.MVPlanValidationResult;
+import com.starrocks.connector.TableVersionRange;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.util.DateUtils;
 import com.starrocks.common.util.PropertyAnalyzer;
-import com.starrocks.common.util.ThreadUtil;
 import com.starrocks.persist.CreateTableInfo;
 import com.starrocks.persist.OperationType;
 import com.starrocks.persist.metablock.SRMetaBlockReaderV2;
@@ -50,12 +53,14 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DDLStmtExecutor;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.scheduler.Constants;
+import com.starrocks.scheduler.SubmitResult;
 import com.starrocks.scheduler.TaskBuilder;
 import com.starrocks.scheduler.TaskManager;
 import com.starrocks.scheduler.persist.TaskRunStatus;
 import com.starrocks.schema.MTable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LocalMetastore;
+import com.starrocks.server.MetadataMgr;
 import com.starrocks.sql.analyzer.AlterSystemStmtAnalyzer;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.MaterializedViewAnalyzer;
@@ -66,8 +71,13 @@ import com.starrocks.sql.ast.CreateMaterializedViewStmt;
 import com.starrocks.sql.ast.DmlStmt;
 import com.starrocks.sql.ast.RefreshSchemeClause;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.optimizer.CachingMvPlanContextBuilder;
 import com.starrocks.sql.optimizer.MvRewritePreprocessor;
+import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.Operator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalIcebergScanOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MVTestBase;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
@@ -75,14 +85,14 @@ import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.statistic.StatisticsMetaManager;
 import com.starrocks.system.Backend;
 import com.starrocks.system.SystemInfoService;
+import com.starrocks.thrift.TGetTasksParams;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
-import mockit.Expectations;
 import mockit.Mock;
 import mockit.MockUp;
-import mockit.Mocked;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -90,17 +100,21 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.Mockito;
 
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.time.LocalDateTime;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static com.starrocks.sql.optimizer.MVTestUtils.waitingRollupJobV2Finish;
@@ -338,20 +352,33 @@ public class CreateMaterializedViewTest extends MVTestBase {
         stmtExecutor.execute();
     }
 
-    private List<TaskRunStatus> waitingTaskFinish() {
+    private List<TaskRunStatus> waitingTaskFinish(String mvTaskName) {
+        // Poll the task-run state for THIS task only, up to 15s with a 500ms interval.
+        // The previous version captured getMatchedTaskRunStatus(null) once at the start
+        // and then re-checked taskRuns.get(0) in a loop. That had two bugs:
+        //   1. The list was a snapshot - new pending/running runs submitted after the
+        //      first call were invisible, so the loop could return immediately by
+        //      seeing only an old, already-finished history entry.
+        //   2. Filter was null, so the "first" run might belong to any task in the
+        //      database, not the one the caller cares about.
+        // Both bugs were masked at the call sites by an unconditional Thread.sleep(4000L)
+        // inside getMaterializedViewChecked() that gave the periodic refresh task time
+        // to fire and reach a quiescent state before this method was even invoked.
         TaskManager taskManager = GlobalStateMgr.getCurrentState().getTaskManager();
-        List<TaskRunStatus> taskRuns = taskManager.getMatchedTaskRunStatus(null);
-        int retryCount = 0, maxRetry = 50;
-        while (retryCount < maxRetry) {
-            ThreadUtil.sleepAtLeastIgnoreInterrupts(200L);
-            Constants.TaskRunState state = taskRuns.get(0).getState();
-            if (state.isFinishState()) {
-                break;
-            }
-            retryCount++;
-            LOG.info("waiting for TaskRunState retryCount:" + retryCount);
-        }
-        return taskRuns;
+        TGetTasksParams params = new TGetTasksParams();
+        params.setTask_name(mvTaskName);
+        Awaitility.await()
+                .atMost(15, TimeUnit.SECONDS)
+                .pollInterval(500, TimeUnit.MILLISECONDS)
+                .until(() -> {
+                    List<TaskRunStatus> runs = taskManager.getMatchedTaskRunStatus(params);
+                    // At least one run must exist (covers the initial periodic-fire wait)
+                    // AND no pending/running runs may remain for this task name (so any
+                    // executeTask() submission made just before this call has drained).
+                    return !runs.isEmpty()
+                            && runs.stream().allMatch(r -> r.getState().isFinishState());
+                });
+        return taskManager.getMatchedTaskRunStatus(params);
     }
 
     // ========== full test ==========
@@ -423,7 +450,7 @@ public class CreateMaterializedViewTest extends MVTestBase {
 
     public void testFullCreateSync(MaterializedView materializedView, Table baseTable) throws Exception {
         String mvTaskName = TaskBuilder.getMvTaskName(materializedView.getId());
-        List<TaskRunStatus> taskRuns = waitingTaskFinish();
+        List<TaskRunStatus> taskRuns = waitingTaskFinish(mvTaskName);
         Assertions.assertEquals(Constants.TaskRunState.SKIPPED, taskRuns.get(0).getState());
 
         validatePartitionSync(baseTable, materializedView);
@@ -443,7 +470,7 @@ public class CreateMaterializedViewTest extends MVTestBase {
         StatementBase statement = SqlParser.parseSingleStatement(sql, connectContext.getSessionVariable().getSqlMode());
         new StmtExecutor(connectContext, statement).execute();
         GlobalStateMgr.getCurrentState().getTaskManager().executeTask(mvTaskName);
-        waitingTaskFinish();
+        waitingTaskFinish(mvTaskName);
     }
 
     @Test
@@ -3065,14 +3092,42 @@ public class CreateMaterializedViewTest extends MVTestBase {
         }
     }
 
-    @Test
-    public void testCreateAsync_Deferred(@Mocked TaskManager taskManager) throws Exception {
-        new Expectations() {
-            {
-                taskManager.executeTask((String) any);
-                times = 0;
+    // Counts invocations of TaskManager.executeTask(String). Used by the three
+    // testCreateAsync_* tests below in place of @Mocked TaskManager.
+    //
+    // Why a targeted MockUp instead of @Mocked TaskManager:
+    //   @Mocked TaskManager replaces every public method body of the class with a
+    //   JMockit stub for the duration of the test method. TaskManager.taskUnlock()
+    //   is public; tryTaskLock()/takeTaskLock() are private and therefore NOT
+    //   stubbed. If the TaskCleaner daemon happens to be inside one of the public
+    //   task-locked methods (e.g. removeExpiredTasks) when the test starts, the
+    //   real tryLock has already incremented the hold count - but the finally's
+    //   taskUnlock() call lands in the JMockit stub instead of taskLock.unlock().
+    //   The hold count never returns to zero, TaskCleaner becomes the perpetual
+    //   fair-lock owner, and every later test that drops a real-task MV wedges
+    //   in @AfterEach -> dropMaterializedView -> TaskManager.getTask ->
+    //   takeTaskLock. Observed as a flaky 1+ hour CI hang, reproduced twice
+    //   (2026-05-13 and 2026-05-29) with identical 2:06 elapsed-time fingerprint.
+    //   See trouble-shoot/fe-ut-timeout/findings-v2.html for the full write-up.
+    //
+    // The targeted MockUp only stubs the single public method we care about
+    // (executeTask(String)), so taskUnlock() and other TaskManager methods keep
+    // their real bodies and the strike window disappears.
+    private AtomicInteger installExecuteTaskCounter() {
+        AtomicInteger calls = new AtomicInteger();
+        new MockUp<TaskManager>() {
+            @Mock
+            public SubmitResult executeTask(String taskName) {
+                calls.incrementAndGet();
+                return new SubmitResult(null, SubmitResult.SubmitStatus.SUBMITTED);
             }
         };
+        return calls;
+    }
+
+    @Test
+    public void testCreateAsync_Deferred() throws Exception {
+        AtomicInteger executeTaskCalls = installExecuteTaskCounter();
         starRocksAssert.withMaterializedView(
                 "create materialized view deferred_async " +
                         "refresh deferred async distributed by hash(c_1_9) as" +
@@ -3085,16 +3140,12 @@ public class CreateMaterializedViewTest extends MVTestBase {
                 "create materialized view deferred_scheduled " +
                         "refresh deferred async every(interval 1 day) distributed by hash(c_1_9) as" +
                         " select c_1_9, c_1_4 from t1");
+        Assertions.assertEquals(0, executeTaskCalls.get());
     }
 
     @Test
-    public void testCreateAsync_Immediate(@Mocked TaskManager taskManager) throws Exception {
-        new Expectations() {
-            {
-                taskManager.executeTask((String) any);
-                times = 3;
-            }
-        };
+    public void testCreateAsync_Immediate() throws Exception {
+        AtomicInteger executeTaskCalls = installExecuteTaskCounter();
         starRocksAssert.withMaterializedView(
                 "create materialized view async_immediate " +
                         "refresh immediate async distributed by hash(c_1_9) as" +
@@ -3107,16 +3158,12 @@ public class CreateMaterializedViewTest extends MVTestBase {
                 "create materialized view schedule_immediate " +
                         "refresh immediate async every(interval 1 day) distributed by hash(c_1_9) as" +
                         " select c_1_9, c_1_4 from t1");
+        Assertions.assertEquals(3, executeTaskCalls.get());
     }
 
     @Test
-    public void testCreateAsync_Immediate_Implicit(@Mocked TaskManager taskManager) throws Exception {
-        new Expectations() {
-            {
-                taskManager.executeTask((String) any);
-                times = 3;
-            }
-        };
+    public void testCreateAsync_Immediate_Implicit() throws Exception {
+        AtomicInteger executeTaskCalls = installExecuteTaskCounter();
         starRocksAssert.withMaterializedView(
                 "create materialized view async_immediate_implicit " +
                         "refresh async distributed by hash(c_1_9) as" +
@@ -3129,6 +3176,7 @@ public class CreateMaterializedViewTest extends MVTestBase {
                 "create materialized view schedule_immediate_implicit " +
                         "refresh async every(interval 1 day) distributed by hash(c_1_9) as" +
                         " select c_1_9, c_1_4 from t1");
+        Assertions.assertEquals(3, executeTaskCalls.get());
     }
 
     private void testMVColumnAlias(String expr) throws Exception {
@@ -3849,12 +3897,15 @@ public class CreateMaterializedViewTest extends MVTestBase {
                     (CreateMaterializedViewStatement) statementBase;
 
             currentState.getLocalMetastore().createMaterializedView(createMaterializedViewStatement);
-            ThreadUtil.sleepAtLeastIgnoreInterrupts(4000L);
 
             TableName mvName = createMaterializedViewStatement.getTableName();
-            Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(testDb.getFullName(), mvName.getTbl());
-            Assertions.assertNotNull(table);
-            Assertions.assertTrue(table instanceof MaterializedView);
+            String mvTableName = mvName.getTbl();
+            Awaitility.await()
+                    .atMost(5, TimeUnit.SECONDS)
+                    .pollInterval(200, TimeUnit.MILLISECONDS)
+                    .until(() -> GlobalStateMgr.getCurrentState().getLocalMetastore()
+                            .getTable(testDb.getFullName(), mvTableName) instanceof MaterializedView);
+            Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(testDb.getFullName(), mvTableName);
             return (MaterializedView) table;
         } catch (Exception e) {
             Assertions.fail(e.getMessage());
@@ -3870,14 +3921,26 @@ public class CreateMaterializedViewTest extends MVTestBase {
                     (CreateMaterializedViewStatement) statementBase;
 
             currentState.getLocalMetastore().createMaterializedView(createMaterializedViewStatement);
-            ThreadUtil.sleepAtLeastIgnoreInterrupts(4000L);
 
             TableName mvTableName = createMaterializedViewStatement.getTableName();
             mvName = mvTableName.getTbl();
 
+            // Poll for the named MV to appear in the local metastore, up to 5s with a 200ms
+            // interval. Replaces an unconditional Thread.sleep(4000L) that this helper used
+            // to do after createMaterializedView. The sleep was originally added in PR
+            // #9233 (Jul 2022) for one test that needed a periodic-refresh task to fire at
+            // least once; a subsequent refactor inherited it into this helper used by
+            // ~20 tests that only read the MV schema (no periodic refresh involved). The
+            // polling form costs ~0ms when the MV is already visible (the typical case,
+            // since createMaterializedView is synchronous) while still tolerating any
+            // future async registration delay.
+            String finalMvName = mvName;
+            Awaitility.await()
+                    .atMost(5, TimeUnit.SECONDS)
+                    .pollInterval(200, TimeUnit.MILLISECONDS)
+                    .until(() -> GlobalStateMgr.getCurrentState().getLocalMetastore()
+                            .getTable(testDb.getFullName(), finalMvName) instanceof MaterializedView);
             Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(testDb.getFullName(), mvName);
-            Assertions.assertNotNull(table);
-            Assertions.assertTrue(table instanceof MaterializedView);
             MaterializedView mv = (MaterializedView) table;
 
             return mv.getFullSchema().stream().filter(Column::isKey).collect(Collectors.toList());
@@ -4178,9 +4241,23 @@ public class CreateMaterializedViewTest extends MVTestBase {
                 return Joiner.on(":").join("tbl", uuid);
             }
         };
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Optional<Table> getTableWithIdentifier(ConnectContext context, BaseTableInfo baseTableInfo) {
+                DeltaLakeTable mockTable = new DeltaLakeTable();
+                return Optional.of(mockTable);
+            }
+        };
         starRocksAssert.withMaterializedView("create materialized view mv_deltalake " +
                 " refresh manual" +
                 " as select * from deltalake_catalog.deltalake_db.tbl");
+    }
+
+    @Test
+    public void createPaimonMV() throws Exception {
+        starRocksAssert.withMaterializedView("create materialized view mv_paimon " +
+                " refresh manual" +
+                " as select * from paimon0.pmn_db1.unpartitioned_table");
     }
 
     @Test
@@ -5718,5 +5795,149 @@ public class CreateMaterializedViewTest extends MVTestBase {
         ScalarType scalarType0 = (ScalarType) type0;
         Assertions.assertEquals(1048576, scalarType0.getLength());
         Config.transform_type_prefer_string_for_varchar = false;
+    }
+
+    @Test
+    public void testCreateMVWithGeneratedColumn() throws Exception {
+        starRocksAssert.withTable("\n" +
+                "CREATE TABLE `user_events` (\n" +
+                "  `user_id` varchar(128) NULL COMMENT \"\",\n" +
+                "  `event_ts` bigint(20) NULL COMMENT \"\",\n" +
+                "  `event_name` varchar(128) NULL COMMENT \"\",\n" +
+                "  `session_id` varchar(128) NULL COMMENT \"\",\n" +
+                "  `event_type` varchar(64) NULL COMMENT \"\",\n" +
+                "  `event_level` varchar(64) NULL COMMENT \"\",\n" +
+                "  `properties` json NULL COMMENT \"\",\n" +
+                "  `dt` datetime NULL AS date_trunc('day', from_unixtime(`event_ts` / 1000)) COMMENT \"\"\n" +
+                ") ENGINE=OLAP \n" +
+                "DUPLICATE KEY(`user_id`, `event_ts`, `event_name`)\n" +
+                "COMMENT \"OLAP\"\n" +
+                "PARTITION BY (`dt`)\n" +
+                "DISTRIBUTED BY HASH(`user_id`) BUCKETS 10 \n" +
+                "PROPERTIES (\n" +
+                "\"replication_num\" = \"1\"\n" +
+                ");");
+        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW `test`.`user_events_agg_mv`\n" +
+                "PARTITION BY dt\n" +
+                "REFRESH ASYNC EVERY(INTERVAL 1 DAY)\n" +
+                "PROPERTIES (\n" +
+                "  \"partition_refresh_number\" = \"1\",\n" +
+                "  \"partition_ttl\" = \"100 DAY\"\n" +
+                ")\n" +
+                "AS\n" +
+                "WITH filtered_events AS (\n" +
+                "  SELECT\n" +
+                "    dt,\n" +
+                "    user_id,\n" +
+                "    session_id,\n" +
+                "    event_ts,\n" +
+                "    properties,\n" +
+                "    CAST(properties->'$.category_id' AS VARCHAR) as category_id,\n" +
+                "    CAST(properties->'$.product_id' AS VARCHAR) as product_id,\n" +
+                "    CAST(properties->'$.resource_id' AS VARCHAR) as resource_id,\n" +
+                "    properties->'$.resource_type' as resource_type_code,\n" +
+                "    CASE \n" +
+                "      WHEN resource_type_code IN (1, '1', 'category') THEN 'category'\n" +
+                "      WHEN resource_type_code IN (2, '2', 'product') THEN 'product'\n" +
+                "      WHEN resource_type_code IN (3, '3', 'brand') THEN 'brand'\n" +
+                "      ELSE NULL\n" +
+                "    END as resource_type\n" +
+                "  FROM user_events\n" +
+                "  WHERE dt >= CURRENT_DATE - INTERVAL 90 DAY\n" +
+                "    AND event_level IN ('click', 'view')\n" +
+                "    AND event_name != 'page_exit'\n" +
+                "),\n" +
+                "resource_interests AS (\n" +
+                "  SELECT\n" +
+                "    dt,\n" +
+                "    user_id,\n" +
+                "    session_id,\n" +
+                "    event_ts,\n" +
+                "    'category' as resource_type,\n" +
+                "    category_id as resource_id\n" +
+                "  FROM filtered_events\n" +
+                "  WHERE category_id IS NOT NULL\n" +
+                "\n" +
+                "  UNION ALL\n" +
+                "\n" +
+                "  SELECT\n" +
+                "    dt,\n" +
+                "    user_id,\n" +
+                "    session_id,\n" +
+                "    event_ts,\n" +
+                "    'product' as resource_type,\n" +
+                "    product_id as resource_id\n" +
+                "  FROM filtered_events\n" +
+                "  WHERE product_id IS NOT NULL\n" +
+                "\n" +
+                "  UNION ALL\n" +
+                "\n" +
+                "  SELECT\n" +
+                "    dt,\n" +
+                "    user_id,\n" +
+                "    session_id,\n" +
+                "    event_ts,\n" +
+                "    resource_type,\n" +
+                "    resource_id\n" +
+                "  FROM filtered_events\n" +
+                "  WHERE resource_type IS NOT NULL AND resource_id IS NOT NULL\n" +
+                ")\n" +
+                "\n" +
+                "SELECT\n" +
+                "  dt,\n" +
+                "  user_id,\n" +
+                "  resource_type,\n" +
+                "  resource_id,\n" +
+                "  COUNT(DISTINCT session_id) AS session_count,\n" +
+                "  COUNT(*) AS event_count\n" +
+                "FROM resource_interests\n" +
+                "WHERE user_id IS NOT NULL AND user_id != ''\n" +
+                "GROUP BY dt, user_id, resource_type, resource_id;");
+    }
+
+    @Test
+    public void testRemoveHeavyObjectsFromTableClearsNativeIcebergTable() throws Exception {
+        Column column = new Column("c1", com.starrocks.catalog.Type.INT);
+        ColumnRefOperator colRef = new ColumnRefOperator(1, com.starrocks.catalog.Type.INT, "c1", true);
+
+        org.apache.iceberg.BaseTable nativeTable = Mockito.mock(org.apache.iceberg.BaseTable.class);
+        org.apache.iceberg.Schema schema =
+                new org.apache.iceberg.Schema(org.apache.iceberg.types.Types.NestedField.required(
+                        1, "c1", org.apache.iceberg.types.Types.IntegerType.get()));
+        org.apache.iceberg.PartitionSpec spec =
+                org.apache.iceberg.PartitionSpec.builderFor(schema).identity("c1").build();
+        org.apache.iceberg.TableMetadata meta = Mockito.mock(org.apache.iceberg.TableMetadata.class);
+        org.apache.iceberg.TableOperations ops = Mockito.mock(org.apache.iceberg.TableOperations.class);
+        Mockito.when(nativeTable.schema()).thenReturn(schema);
+        Mockito.when(nativeTable.spec()).thenReturn(spec);
+        Mockito.when(nativeTable.operations()).thenReturn(ops);
+        Mockito.when(ops.current()).thenReturn(meta);
+        Mockito.when(meta.uuid()).thenReturn("uuid-1234");
+
+        IcebergTable icebergTable = IcebergTable.builder()
+                .setId(1)
+                .setSrTableName("t")
+                .setCatalogName("iceberg")
+                .setCatalogDBName("db")
+                .setCatalogTableName("t")
+                .setNativeTable(nativeTable)
+                .setFullSchema(java.util.List.of(column))
+                .build();
+
+        LogicalIcebergScanOperator scan = new LogicalIcebergScanOperator(
+                icebergTable,
+                ImmutableMap.of(colRef, column),
+                ImmutableMap.of(column, colRef),
+                Operator.DEFAULT_LIMIT,
+                null,
+                TableVersionRange.empty());
+        OptExpression opt = OptExpression.create(scan);
+
+        Method remover = CachingMvPlanContextBuilder.class
+                .getDeclaredMethod("removeHeavyObjectsFromTable", OptExpression.class);
+        remover.setAccessible(true);
+        remover.invoke(null, opt);
+
+        Assertions.assertTrue(scan.getTable() instanceof LightWeightIcebergTable);
     }
 }

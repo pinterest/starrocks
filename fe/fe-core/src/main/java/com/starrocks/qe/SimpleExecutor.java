@@ -19,6 +19,7 @@ import com.starrocks.common.AuditLog;
 import com.starrocks.common.Pair;
 import com.starrocks.common.Status;
 import com.starrocks.common.util.DebugUtil;
+import com.starrocks.common.util.SqlCredentialRedactor;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.sql.StatementPlanner;
 import com.starrocks.sql.analyzer.Analyzer;
@@ -54,25 +55,45 @@ public class SimpleExecutor {
 
     private final TResultSinkType queryResultProtocol;
 
+    private int dop = 0;
+
     public SimpleExecutor(String name, TResultSinkType queryResultProtocol) {
         this.name = name;
         this.queryResultProtocol = queryResultProtocol;
     }
 
+    /**
+     * Set the execution DOP of this executor.
+     */
+    public void setDop(int dop) {
+        this.dop = dop;
+    }
+
     public void executeDML(String sql) {
+        executeDMLOrControl(sql, SqlType.DML);
+    }
+
+    public void executeControl(String sql) {
+        executeDMLOrControl(sql, SqlType.CONTROL);
+    }
+
+    private void executeDMLOrControl(String sql, SqlType type) {
         ConnectContext prev = ConnectContext.get();
         try {
             ConnectContext context = createConnectContext();
             StatementBase parsedStmt = SqlParser.parseOneWithStarRocksDialect(sql, context.getSessionVariable());
-            Preconditions.checkState(parsedStmt instanceof DmlStmt, "the statement should be dml");
+            if (type == SqlType.DML) {
+                Preconditions.checkState(parsedStmt instanceof DmlStmt, "the statement should be DML statement");
+            }
             StmtExecutor executor = StmtExecutor.newInternalExecutor(context, parsedStmt);
             context.setExecutor(executor);
             context.setQueryId(UUIDUtil.genUUID());
-            AuditLog.getInternalAudit().info(name + " execute SQL | Query_id {} | SQL {}",
-                    DebugUtil.printId(context.getQueryId()), sql);
+            context.getSessionVariable().setPipelineDop(dop);
+            AuditLog.getInternalAudit().info("{} execute SQL | Query_id {} | {} {}",
+                    name, DebugUtil.printId(context.getQueryId()), type.name(), SqlCredentialRedactor.redact(sql));
             executor.execute();
         } catch (Exception e) {
-            LOG.error(name + " execute SQL {} failed: {}", sql, e.getMessage(), e);
+            LOG.error(name + " execute SQL {} failed: {}", SqlCredentialRedactor.redact(sql), e.getMessage(), e);
             throw new SemanticException(String.format(name + " execute sql failed: %s", e.getMessage()), e);
         } finally {
             ConnectContext.remove();
@@ -92,16 +113,18 @@ public class SimpleExecutor {
             StmtExecutor executor = StmtExecutor.newInternalExecutor(context, parsedStmt);
             context.setExecutor(executor);
             context.setQueryId(UUIDUtil.genUUID());
-            AuditLog.getInternalAudit().info(name + " execute SQL | Query_id {} | SQL {}",
-                    DebugUtil.printId(context.getQueryId()), sql);
+            context.getSessionVariable().setPipelineDop(dop);
+            AuditLog.getInternalAudit()
+                    .info("{} execute SQL | Query_id {} | DQL {}", name, DebugUtil.printId(context.getQueryId()),
+                            SqlCredentialRedactor.redact(sql));
             Pair<List<TResultBatch>, Status> sqlResult = executor.executeStmtWithExecPlan(context, execPlan);
             if (!sqlResult.second.ok()) {
                 throw new SemanticException(name + "execute sql failed with status: " + sqlResult.second.getErrorMsg());
             }
             return sqlResult.first;
         } catch (Exception e) {
-            LOG.error(name + " execute SQL failed {}", sql, e);
-            throw new SemanticException(name + "execute sql failed: " + sql, e);
+            LOG.error(name + " execute SQL failed {}", SqlCredentialRedactor.redact(sql), e);
+            throw new SemanticException(name + "execute sql failed: " + SqlCredentialRedactor.redact(sql), e);
         } finally {
             ConnectContext.remove();
             if (prev != null) {
@@ -119,9 +142,9 @@ public class SimpleExecutor {
                 Analyzer.analyze(parsedStmt, context);
                 DDLStmtExecutor.execute(parsedStmt, context);
             }
-            AuditLog.getInternalAudit().info(name + " execute DDL | SQL {}", sql);
+            AuditLog.getInternalAudit().info("{} execute DDL | DDL {}", name, SqlCredentialRedactor.redact(sql));
         } catch (Exception e) {
-            LOG.error(name + "execute DDL error: {}", sql, e);
+            LOG.error(name + "execute DDL error: {}", SqlCredentialRedactor.redact(sql), e);
             throw new RuntimeException(e);
         } finally {
             ConnectContext.remove();
@@ -133,5 +156,10 @@ public class SimpleExecutor {
         context.setThreadLocalInfo();
         context.setNeedQueued(false);
         return context;
+    }
+
+    private enum SqlType {
+        DML,
+        CONTROL
     }
 }

@@ -27,13 +27,13 @@ import com.google.common.util.concurrent.Uninterruptibles;
 import com.starrocks.analysis.Expr;
 import com.starrocks.catalog.BaseTableInfo;
 import com.starrocks.catalog.Column;
-import com.starrocks.catalog.DataProperty;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.PartitionKey;
+import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.ResourceGroup;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableProperty;
@@ -73,7 +73,6 @@ import com.starrocks.scheduler.mv.MVVersionManager;
 import com.starrocks.scheduler.persist.MVTaskRunExtraMessage;
 import com.starrocks.scheduler.persist.TaskRunStatus;
 import com.starrocks.server.GlobalStateMgr;
-import com.starrocks.server.LocalMetastore;
 import com.starrocks.sql.StatementPlanner;
 import com.starrocks.sql.analyzer.MaterializedViewAnalyzer;
 import com.starrocks.sql.analyzer.PlannerMetaLocker;
@@ -85,14 +84,13 @@ import com.starrocks.sql.common.ListPartitionDiffer;
 import com.starrocks.sql.common.PListCell;
 import com.starrocks.sql.common.QueryDebugOptions;
 import com.starrocks.sql.common.SyncPartitionUtils;
-import com.starrocks.sql.optimizer.CachingMvPlanContextBuilder;
 import com.starrocks.sql.optimizer.QueryMaterializationContext;
+import com.starrocks.sql.optimizer.function.MetaFunctions;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MvUtils;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.thrift.TUniqueId;
 import org.apache.commons.collections.CollectionUtils;
-import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
@@ -247,7 +245,7 @@ public class PartitionBasedMvRefreshProcessor extends BaseTaskRunProcessor {
                 refreshExternalTable(context, baseTableCandidatePartitions);
             }
 
-            if (!Config.enable_materialized_view_external_table_precise_refresh || retryNum > 1) {
+            if (shouldSyncPartitionsAfterExternalRefresh(retryNum)) {
                 try (Timer ignored = Tracers.watchScope("MVRefreshSyncPartitions")) {
                     // sync partitions between mv and base tables out of lock
                     // do it outside lock because it is a time-cost operation
@@ -364,6 +362,19 @@ public class PartitionBasedMvRefreshProcessor extends BaseTaskRunProcessor {
     }
 
     /**
+     * Get the trace info for mv refresh for better debugging.
+     * @return current mv refresh trace info about base tables and partitions.
+     */
+    private String getMVRefreshTraceInfo() {
+        try {
+            return MetaFunctions.inspectMVRefreshInfo(db, mv);
+        } catch (Exception e) {
+            logger.warn("failed to inspect mv refresh info for mv: {}", mv.getName(), e);
+        }
+        return "";
+    }
+
+    /**
      * Retry the `doRefreshMaterializedView` method to avoid insert fails in occasional cases.
      */
     private Constants.TaskRunState doRefreshMaterializedViewWithRetry(
@@ -372,6 +383,11 @@ public class PartitionBasedMvRefreshProcessor extends BaseTaskRunProcessor {
         // Use current connection variables instead of mvContext's session variables to be better debug.
         int maxRefreshMaterializedViewRetryNum = getMaxRefreshMaterializedViewRetryNum(taskRunContext.getCtx());
         logger.info("start to refresh mv with retry times:{}", maxRefreshMaterializedViewRetryNum);
+
+        // record mv refresh trace info for better debugging
+        // TODO: it may be too long, need to optimize it later.
+        String mvRefreshInfo = getMVRefreshTraceInfo();
+        Tracers.record("MVRefreshPartitionInfo", mvRefreshInfo);
 
         Throwable lastException = null;
         int lockFailedTimes = 0;
@@ -431,7 +447,7 @@ public class PartitionBasedMvRefreshProcessor extends BaseTaskRunProcessor {
         // 0. Compute the base-table partitions to check for external table
         // The candidate partition info is used to refresh the external table
         Map<TableSnapshotInfo, Set<String>> baseTableCandidatePartitions = Maps.newHashMap();
-        if (Config.enable_materialized_view_external_table_precise_refresh) {
+        if (isEnableExternalTablePreciseRefresh()) {
             try (Timer ignored = Tracers.watchScope("MVRefreshComputeCandidatePartitions")) {
                 if (!syncPartitions(context, false)) {
                     throw new DmlException(String.format("materialized view %s refresh task failed: sync partition failed",
@@ -654,6 +670,53 @@ public class PartitionBasedMvRefreshProcessor extends BaseTaskRunProcessor {
         return MvUtils.getRelatedMvs(ctx, 1, baseTables).size() > 1;
     }
 
+    private boolean isEnableExternalTablePreciseRefresh() {
+        if (!Config.enable_materialized_view_external_table_precise_refresh) {
+            return false;
+        }
+        for (BaseTableInfo baseTableInfo : mv.getBaseTableInfos()) {
+            Optional<Table> optTable = MvUtils.getTable(baseTableInfo);
+            if (optTable.isEmpty()) {
+                continue;
+            }
+            Table table = optTable.get();
+            if (isRefreshableExternalBaseTable(table) && supportsPreciseExternalTableRefresh(table)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isRefreshableExternalBaseTable(Table table) {
+        return !(table.isNativeTableOrMaterializedView() || table.isView()
+                || MaterializedViewAnalyzer.isExternalTableFromResource(table));
+    }
+
+    private boolean supportsPreciseExternalTableRefresh(Table table) {
+        // Only connectors that actually consume partition names can safely keep the precise-refresh fast path.
+        return table.isHiveTable() || table.isHudiTable();
+    }
+
+    private boolean shouldSyncPartitionsAfterExternalRefresh(int retryNum) {
+        if (!isEnableExternalTablePreciseRefresh() || retryNum > 1) {
+            return true;
+        }
+
+        for (BaseTableInfo baseTableInfo : mv.getBaseTableInfos()) {
+            Optional<Table> optTable = MvUtils.getTable(baseTableInfo);
+            if (optTable.isEmpty()) {
+                continue;
+            }
+            Table table = optTable.get();
+            // Iceberg/JDBC/Paimon/Delta/ODPS still refresh table-level metadata. If we skip syncPartitions here,
+            // later phases may continue using snapshotBaseTables collected before refreshExternalTable().
+            if (isRefreshableExternalBaseTable(table) && !supportsPreciseExternalTableRefresh(table)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public MVTaskRunExtraMessage getMVTaskRunExtraMessage() {
         if (this.mvContext.status == null) {
             return null;
@@ -773,14 +836,14 @@ public class PartitionBasedMvRefreshProcessor extends BaseTaskRunProcessor {
             // refresh old table
             Table table = optTable.get();
             // if table is native table or materialized view or connector view or external table, no need to refresh
-            if (table.isNativeTableOrMaterializedView() || table.isView()
-                    || MaterializedViewAnalyzer.isExternalTableFromResource(table)) {
+            if (!isRefreshableExternalBaseTable(table)) {
                 logger.debug("No need to refresh table:{} because it is native table or mv or connector view",
                         baseTableInfo.getTableInfoStr());
                 continue;
             }
             TableSnapshotInfo snapshotInfo = new TableSnapshotInfo(baseTableInfo, table);
-            Set<String> basePartitions = baseTableCandidatePartitions.get(snapshotInfo);
+            Set<String> basePartitions = supportsPreciseExternalTableRefresh(table)
+                    ? baseTableCandidatePartitions.get(snapshotInfo) : null;
             if (CollectionUtils.isNotEmpty(basePartitions)) {
                 // only refresh referenced partitions, to reduce metadata overhead
                 List<String> realPartitionNames = basePartitions.stream()
@@ -789,9 +852,11 @@ public class PartitionBasedMvRefreshProcessor extends BaseTaskRunProcessor {
                 connectContext.getGlobalStateMgr().getMetadataMgr().refreshTable(baseTableInfo.getCatalogName(),
                         baseTableInfo.getDbName(), table, realPartitionNames, false);
             } else {
-                // refresh the whole table, which may be costly in extreme case
+                // Hive/Hudi can keep refreshing cached partitions here. Other external connectors need a fuller
+                // invalidation so the next syncPartitions() can rebuild snapshotBaseTables from fresh metadata.
+                boolean onlyCachedPartitions = supportsPreciseExternalTableRefresh(table);
                 connectContext.getGlobalStateMgr().getMetadataMgr().refreshTable(baseTableInfo.getCatalogName(),
-                        baseTableInfo.getDbName(), table, Lists.newArrayList(), true);
+                        baseTableInfo.getDbName(), table, Lists.newArrayList(), onlyCachedPartitions);
             }
             // should clear query cache
             connectContext.getGlobalStateMgr().getMetadataMgr().removeQueryMetadata();
@@ -979,31 +1044,19 @@ public class PartitionBasedMvRefreshProcessor extends BaseTaskRunProcessor {
                     throw new DmlException("Force refresh failed, database:" + db.getFullName() + " not exist");
                 }
                 try {
-                    PartitionInfo partitionInfo = mv.getPartitionInfo();
-                    DataProperty dataProperty = null;
-                    if (!mv.isPartitionedTable()) {
-                        String partitionName = toRefreshPartitions.iterator().next();
-                        Partition partition = mv.getPartition(partitionName);
-                        dataProperty = partitionInfo.getDataProperty(partition.getId());
-                        mv.dropPartition(db.getId(), partitionName, false);
+                    // for non-partitioned MVs, or for complete refresh of partitioned MVs, just clear the visible
+                    // version map directly since all partitions will be refreshed.
+                    if (!mv.isPartitionedTable() || mvRefreshParams.isCompleteRefresh()) {
+                        mv.getRefreshScheme().getAsyncRefreshContext().clearVisibleVersionMap();
                     } else {
-                        for (String partName : toRefreshPartitions) {
-                            mvRefreshPartitioner.dropPartition(db, mv, partName);
-                        }
-                    }
-
-                    // for non-partitioned table, we need to build the partition here
-                    if (!mv.isPartitionedTable()) {
-                        LocalMetastore localMetastore = GlobalStateMgr.getCurrentState().getLocalMetastore();
-                        ConnectContext connectContext = mvContext.getCtx();
-                        localMetastore.buildNonPartitionOlapTable(db, mv, partitionInfo, dataProperty,
-                                connectContext.getCurrentWarehouseId());
+                        mv.getRefreshScheme().getAsyncRefreshContext().clearVisibleVersionMapByMVPartitions(
+                                toRefreshPartitions);
                     }
                 } catch (Exception e) {
-                    logger.warn("failed to drop partitions {} for force refresh",
+                    logger.warn("failed to clear version map {} for force refresh",
                             Joiner.on(",").join(toRefreshPartitions),
                             DebugUtil.getRootStackTrace(e));
-                    throw new AnalysisException("failed to drop partitions for force refresh: " + e.getMessage());
+                    throw new AnalysisException("failed to clear version map for force refresh: " + e.getMessage());
                 } finally {
                     locker.unLockTableWithIntensiveDbLock(db.getId(), this.mv.getId(), LockType.WRITE);
                 }
@@ -1403,10 +1456,11 @@ public class PartitionBasedMvRefreshProcessor extends BaseTaskRunProcessor {
                             partitionName, baseTable.getName(), refreshedPartitionNames);
                     continue;
                 }
+                PhysicalPartition defaultPartition = partition.getLatestPhysicalPartition();
                 MaterializedView.BasePartitionInfo basePartitionInfo = new MaterializedView.BasePartitionInfo(
                         partition.getId(),
-                        partition.getDefaultPhysicalPartition().getVisibleVersion(),
-                        partition.getDefaultPhysicalPartition().getVisibleVersionTime());
+                        defaultPartition.getVisibleVersion(),
+                        defaultPartition.getVisibleVersionTime());
                 partitionInfos.put(partition.getName(), basePartitionInfo);
             }
             if (logger.isDebugEnabled()) {
@@ -1440,10 +1494,9 @@ public class PartitionBasedMvRefreshProcessor extends BaseTaskRunProcessor {
                 getCurrentState().getMetadataMgr().getPartitions(baseTableInfo.getCatalogName(), table,
                         selectedPartitionNames);
         for (int index = 0; index < selectedPartitionNames.size(); ++index) {
-            long modifiedTime = partitions.get(index).getModifiedTime();
             String partitionName = selectedPartitionNames.get(index);
             MaterializedView.BasePartitionInfo basePartitionInfo =
-                    new MaterializedView.BasePartitionInfo(-1, modifiedTime, modifiedTime);
+                    MaterializedView.BasePartitionInfo.fromExternalTable(partitions.get(index));
             if (Config.enable_mv_automatic_repairing_for_broken_base_tables) {
                 MVPCTMetaRepairer.collectTableRepairInfo(table, partitionName, basePartitionInfo);
             }
@@ -1455,37 +1508,5 @@ public class PartitionBasedMvRefreshProcessor extends BaseTaskRunProcessor {
     @VisibleForTesting
     public Map<Long, TableSnapshotInfo> getSnapshotBaseTables() {
         return snapshotBaseTables;
-    }
-
-    private String getPostRun(ConnectContext ctx, MaterializedView mv) {
-        // check whether it's enabled to analyze MV task after task run for each task run,
-        // so the analyze_for_mv can be set in session variable dynamically
-        if (mv == null) {
-            return "";
-        }
-        return TaskBuilder.getAnalyzeMVStmt(ctx, mv.getName());
-    }
-
-    @Override
-    public void postTaskRun(TaskRunContext context) throws Exception {
-        if (!isNeedToTriggerPostProcess) {
-            return;
-        }
-        final ConnectContext ctx = context.getCtx();
-        try (var ignored = ctx.bindScope()) {
-            // trigger mv into plan cache into plan cache
-            CachingMvPlanContextBuilder.getInstance().loadPlanContextAsync(mv);
-
-            // recreate post run context for each task run
-            final String postRun = getPostRun(ctx, mv);
-            // visible for tests
-            if (mvContext != null) {
-                mvContext.setPostRun(postRun);
-            }
-            context.setPostRun(postRun);
-            if (StringUtils.isNotEmpty(postRun)) {
-                ctx.executeSql(postRun);
-            }
-        }
     }
 }

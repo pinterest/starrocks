@@ -295,7 +295,7 @@ public class TableFunctionTableTest {
     @Test
     public void testCSVDelimiterConverterForUnload() {
         Map<String, String> properties = new HashMap<>();
-        properties.put("path", "file://test_dir");
+        properties.put("path", "file:///test_dir");
         properties.put("format", "csv");
 
         {
@@ -357,5 +357,176 @@ public class TableFunctionTableTest {
         ExceptionChecker.expectThrowsWithMsg(SemanticException.class,
                 "Invalid parquet.version: '2.0'. Expected values should be 2.4, 2.6, 1.0",
                 () -> new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable()));
+    }
+
+    @Test
+    public void testCSVIncludeHeaderForUnload() {
+        Map<String, String> properties = new HashMap<>();
+        properties.put("path", "file:///test_dir");
+        properties.put("format", "csv");
+
+        // default: csv.include_header is false
+        {
+            TableFunctionTable table = new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable());
+            Assertions.assertFalse((Boolean) Deencapsulation.getField(table, "csvIncludeHeader"));
+            // verify toTTableFunctionTable also sets this field
+            Assertions.assertFalse(table.toTTableFunctionTable().isCsv_include_header());
+        }
+
+        // csv.include_header = true
+        {
+            properties.put("csv.include_header", "true");
+            TableFunctionTable table = new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable());
+            Assertions.assertTrue((Boolean) Deencapsulation.getField(table, "csvIncludeHeader"));
+            Assertions.assertTrue(table.toTTableFunctionTable().isCsv_include_header());
+        }
+
+        // csv.include_header = false (explicit)
+        {
+            properties.put("csv.include_header", "false");
+            TableFunctionTable table = new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable());
+            Assertions.assertFalse((Boolean) Deencapsulation.getField(table, "csvIncludeHeader"));
+            Assertions.assertFalse(table.toTTableFunctionTable().isCsv_include_header());
+        }
+
+        // csv.include_header = TRUE (case insensitive)
+        {
+            properties.put("csv.include_header", "TRUE");
+            TableFunctionTable table = new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable());
+            Assertions.assertTrue((Boolean) Deencapsulation.getField(table, "csvIncludeHeader"));
+        }
+
+        // csv.include_header = FALSE (case insensitive)
+        {
+            properties.put("csv.include_header", "FALSE");
+            TableFunctionTable table = new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable());
+            Assertions.assertFalse((Boolean) Deencapsulation.getField(table, "csvIncludeHeader"));
+        }
+
+        // abnormal: invalid value
+        {
+            properties.put("csv.include_header", "invalid");
+            ExceptionChecker.expectThrowsWithMsg(SemanticException.class,
+                    "got invalid parameter \"csv.include_header\" = \"invalid\", expect a boolean value (true or false).",
+                    () -> new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable()));
+        }
+    }
+
+    @Test
+    public void testCSVEncloseEscapeForUnload() {
+        Map<String, String> properties = new HashMap<>();
+        properties.put("path", "file:///test_dir");
+        properties.put("format", "csv");
+
+        // default: neither specified, both are 0 (disabled)
+        {
+            TableFunctionTable table = new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable());
+            Assertions.assertEquals((byte) 0, (byte) Deencapsulation.getField(table, "csvEnclose"));
+            Assertions.assertEquals((byte) 0, (byte) Deencapsulation.getField(table, "csvEscape"));
+            // toTTableFunctionTable should not set these fields when disabled
+            Assertions.assertFalse(table.toTTableFunctionTable().isSetCsv_enclose());
+            Assertions.assertFalse(table.toTTableFunctionTable().isSetCsv_escape());
+        }
+
+        // enclose='"' and escape='"' (RFC 4180 style)
+        {
+            properties.put("csv.enclose", "\"");
+            properties.put("csv.escape", "\"");
+            TableFunctionTable table = new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable());
+            Assertions.assertEquals((byte) '"', (byte) Deencapsulation.getField(table, "csvEnclose"));
+            Assertions.assertEquals((byte) '"', (byte) Deencapsulation.getField(table, "csvEscape"));
+            Assertions.assertTrue(table.toTTableFunctionTable().isSetCsv_enclose());
+            Assertions.assertEquals((byte) '"', table.toTTableFunctionTable().getCsv_enclose());
+            Assertions.assertTrue(table.toTTableFunctionTable().isSetCsv_escape());
+            Assertions.assertEquals((byte) '"', table.toTTableFunctionTable().getCsv_escape());
+        }
+
+        // enclose='"' and escape='\\' (backslash escape style)
+        {
+            properties.put("csv.enclose", "\"");
+            properties.put("csv.escape", "\\");
+            TableFunctionTable table = new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable());
+            Assertions.assertEquals((byte) '"', (byte) Deencapsulation.getField(table, "csvEnclose"));
+            Assertions.assertEquals((byte) '\\', (byte) Deencapsulation.getField(table, "csvEscape"));
+            Assertions.assertEquals((byte) '"', table.toTTableFunctionTable().getCsv_enclose());
+            Assertions.assertEquals((byte) '\\', table.toTTableFunctionTable().getCsv_escape());
+        }
+
+        // only enclose specified (escape disabled)
+        {
+            properties.remove("csv.escape");
+            properties.put("csv.enclose", "|");
+            TableFunctionTable table = new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable());
+            Assertions.assertEquals((byte) '|', (byte) Deencapsulation.getField(table, "csvEnclose"));
+            Assertions.assertEquals((byte) 0, (byte) Deencapsulation.getField(table, "csvEscape"));
+            Assertions.assertTrue(table.toTTableFunctionTable().isSetCsv_enclose());
+            Assertions.assertFalse(table.toTTableFunctionTable().isSetCsv_escape());
+        }
+
+        // abnormal: empty csv.enclose
+        {
+            properties.clear();
+            properties.put("path", "file:///test_dir");
+            properties.put("format", "csv");
+            properties.put("csv.enclose", "");
+            ExceptionChecker.expectThrowsWithMsg(SemanticException.class,
+                    "csv.enclose must be a single-byte ASCII character",
+                    () -> new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable()));
+        }
+
+        // abnormal: empty csv.escape
+        {
+            properties.clear();
+            properties.put("path", "file:///test_dir");
+            properties.put("format", "csv");
+            properties.put("csv.escape", "");
+            ExceptionChecker.expectThrowsWithMsg(SemanticException.class,
+                    "csv.escape must be a single-byte ASCII character",
+                    () -> new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable()));
+        }
+
+        // abnormal: multi-character csv.enclose (would previously silently take first byte)
+        {
+            properties.clear();
+            properties.put("path", "file:///test_dir");
+            properties.put("format", "csv");
+            properties.put("csv.enclose", "ab");
+            ExceptionChecker.expectThrowsWithMsg(SemanticException.class,
+                    "csv.enclose must be a single-byte ASCII character",
+                    () -> new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable()));
+        }
+
+        // abnormal: multi-character csv.escape
+        {
+            properties.clear();
+            properties.put("path", "file:///test_dir");
+            properties.put("format", "csv");
+            properties.put("csv.escape", "\\\\");
+            ExceptionChecker.expectThrowsWithMsg(SemanticException.class,
+                    "csv.escape must be a single-byte ASCII character",
+                    () -> new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable()));
+        }
+
+        // abnormal: multi-byte (non-ASCII) csv.enclose (Chinese char is 3 UTF-8 bytes)
+        {
+            properties.clear();
+            properties.put("path", "file:///test_dir");
+            properties.put("format", "csv");
+            properties.put("csv.enclose", "中");
+            ExceptionChecker.expectThrowsWithMsg(SemanticException.class,
+                    "csv.enclose must be a single-byte ASCII character",
+                    () -> new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable()));
+        }
+
+        // abnormal: multi-byte (non-ASCII) csv.escape
+        {
+            properties.clear();
+            properties.put("path", "file:///test_dir");
+            properties.put("format", "csv");
+            properties.put("csv.escape", "中");
+            ExceptionChecker.expectThrowsWithMsg(SemanticException.class,
+                    "csv.escape must be a single-byte ASCII character",
+                    () -> new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable()));
+        }
     }
 }

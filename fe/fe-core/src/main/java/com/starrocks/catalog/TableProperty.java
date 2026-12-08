@@ -313,6 +313,13 @@ public class TableProperty implements Writable, GsonPostProcessable {
 
     private Multimap<String, String> location;
 
+
+    @SerializedName(value = "enableStatisticCollectOnFirstLoad")
+    private boolean enableStatisticCollectOnFirstLoad = true;
+
+    @SerializedName(value = "enableStatisticCollectOnFirstLoadSet")
+    private boolean enableStatisticCollectOnFirstLoadSet = false;
+
     public TableProperty() {
         this(Maps.newLinkedHashMap());
     }
@@ -330,6 +337,8 @@ public class TableProperty implements Writable, GsonPostProcessable {
         }
         newTableProperty.hasDelete = this.hasDelete;
         newTableProperty.hasForbiddenGlobalDict = this.hasForbiddenGlobalDict;
+        newTableProperty.enableStatisticCollectOnFirstLoad = this.enableStatisticCollectOnFirstLoad;
+        newTableProperty.enableStatisticCollectOnFirstLoadSet = this.enableStatisticCollectOnFirstLoadSet;
         if (this.storageInfo != null) {
             newTableProperty.storageInfo =
                     new StorageInfo(this.storageInfo.getFilePathInfo(), this.storageInfo.getCacheInfo());
@@ -401,6 +410,7 @@ public class TableProperty implements Writable, GsonPostProcessable {
                 buildDataCachePartitionDuration();
                 buildLocation();
                 buildStorageCoolDownTTL();
+                buildEnableStatisticCollectOnFirstLoad();
                 break;
             case OperationType.OP_MODIFY_TABLE_CONSTRAINT_PROPERTY:
                 buildConstraint();
@@ -983,6 +993,25 @@ public class TableProperty implements Writable, GsonPostProcessable {
         return location;
     }
 
+    public boolean enableStatisticCollectOnFirstLoad() {
+        return enableStatisticCollectOnFirstLoad;
+    }
+
+    public boolean isSetEnableStatisticCollectOnFirstLoad() {
+        // Older versions persisted "false" only when the user explicitly disabled this table property,
+        // but also wrote the default "true" on table creation. Preserve explicit false while avoiding
+        // treating old default true as a table-level override.
+        return enableStatisticCollectOnFirstLoadSet ||
+                (properties != null &&
+                        "false".equalsIgnoreCase(properties.get(
+                                PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_COLLECT_ON_FIRST_LOAD)));
+    }
+
+    public void setEnableStatisticCollectOnFirstLoad(boolean enableStatisticCollectOnFirstLoad) {
+        this.enableStatisticCollectOnFirstLoad = enableStatisticCollectOnFirstLoad;
+        this.enableStatisticCollectOnFirstLoadSet = true;
+    }
+
     public TWriteQuorumType writeQuorum() {
         return writeQuorum;
     }
@@ -1095,10 +1124,14 @@ public class TableProperty implements Writable, GsonPostProcessable {
         return useFastSchemaEvolution;
     }
 
-
-
     public static TableProperty read(DataInput in) throws IOException {
         return GsonUtils.GSON.fromJson(Text.readString(in), TableProperty.class);
+    }
+
+    public TableProperty buildEnableStatisticCollectOnFirstLoad() {
+        enableStatisticCollectOnFirstLoad = Boolean.parseBoolean(
+                properties.getOrDefault(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_COLLECT_ON_FIRST_LOAD, "true"));
+        return this;
     }
 
     @Override
@@ -1132,5 +1165,6 @@ public class TableProperty implements Writable, GsonPostProcessable {
         buildLocation();
         buildBaseCompactionForbiddenTimeRanges();
         buildMutableBucketNum();
+        buildEnableStatisticCollectOnFirstLoad();
     }
 }

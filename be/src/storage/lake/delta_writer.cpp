@@ -18,6 +18,7 @@
 #include <fmt/format.h>
 
 #include <memory>
+#include <shared_mutex>
 #include <utility>
 
 #include "column/chunk.h"
@@ -117,6 +118,10 @@ public:
 
     void close();
 
+    void flush_and_wait();
+
+    void release_resources();
+
     [[nodiscard]] int64_t partition_id() const { return _partition_id; }
 
     [[nodiscard]] int64_t tablet_id() const { return _tablet_id; }
@@ -156,11 +161,23 @@ public:
         return _flush_token == nullptr ? nullptr : &(_flush_token->get_stats());
     }
 
+    // Thread-safe accessor: returns a shared_ptr copy so the caller keeps the
+    // FlushToken alive while reading its stats, preventing use-after-free when
+    // close() concurrently resets _flush_token.
+    std::shared_ptr<FlushToken> get_flush_token() const {
+        std::shared_lock l(_cancel_lock);
+        return _flush_token;
+    }
+
     bool has_spill_block() const;
 
     const DictColumnsValidMap* global_dict_columns_valid_info() const;
 
     const GlobalDictByNameMaps* global_dicts() const { return _global_dicts; }
+
+    void set_already_finished(bool val) { _already_finished = val; }
+
+    bool already_finished() const { return _already_finished; }
 
 private:
     Status reset_memtable();
@@ -194,7 +211,7 @@ private:
     std::unique_ptr<TabletWriter> _tablet_writer;
     std::unique_ptr<MemTable> _mem_table;
     std::unique_ptr<MemTableSink> _mem_table_sink;
-    std::unique_ptr<FlushToken> _flush_token;
+    std::shared_ptr<FlushToken> _flush_token;
 
     // The full list of columns defined
     std::shared_ptr<const TabletSchema> _tablet_schema;
@@ -244,6 +261,16 @@ private:
     size_t _max_buffer_rows = std::numeric_limits<size_t>::max();
 
     GlobalDictByNameMaps* _global_dicts = nullptr;
+    // Whether finish() has been called. Used to prevent write/flush tasks after finish task.
+    // This is critical because:
+    // 1. During load spill, finish task may run in a separate thread pool, causing concurrent
+    //    memtable access with write/flush tasks that would still run in the original thread.
+    // 2. After finish completes, txnlog is generated with all data files. Any subsequent write
+    //    tasks will have their data discarded, resulting in data loss.
+    bool _already_finished = false;
+
+    // Protects _flush_token from concurrent access between get_flush_token() and release_resources().
+    mutable std::shared_mutex _cancel_lock;
 };
 
 bool DeltaWriterImpl::is_immutable() const {
@@ -352,6 +379,11 @@ inline Status DeltaWriterImpl::reset_memtable() {
 inline Status DeltaWriterImpl::flush_async() {
     Status st;
     if (_mem_table != nullptr) {
+        DeferOp defer([this] {
+            _mem_table.reset();
+            _last_write_ts = 0;
+        });
+
         RETURN_IF_ERROR(_mem_table->finalize());
         if (_miss_auto_increment_column && _mem_table->get_result_chunk() != nullptr) {
             RETURN_IF_ERROR(fill_auto_increment_id(*_mem_table->get_result_chunk()));
@@ -375,8 +407,6 @@ inline Status DeltaWriterImpl::flush_async() {
                                 << ", is_immutable=" << _is_immutable.load(std::memory_order_relaxed);
                     }
                 });
-        _mem_table.reset(nullptr);
-        _last_write_ts = 0;
     }
     return st;
 }
@@ -759,27 +789,46 @@ Status DeltaWriterImpl::fill_auto_increment_id(const Chunk& chunk) {
     return Status::OK();
 }
 
-void DeltaWriterImpl::close() {
+void DeltaWriterImpl::flush_and_wait() {
     SCOPED_THREAD_LOCAL_MEM_SETTER(_mem_tracker, false);
-    auto start_time = MonotonicNanos();
-    DeferOp defer([&] { ADD_COUNTER_RELAXED(_stats.close_time_ns, MonotonicNanos() - start_time); });
     if (_flush_token != nullptr) {
         auto st = _flush_token->wait();
         LOG_IF(WARNING, !st.ok()) << "flush token error: " << st;
         VLOG(3) << "Tablet_id: " << tablet_id() << ", flush stats: " << _flush_token->get_stats();
     }
-
-    // Destruct variables manually for counting memory usage into |_mem_tracker|
     if (_tablet_writer != nullptr) {
         _tablet_writer->close();
     }
+}
+
+void DeltaWriterImpl::release_resources() {
+    SCOPED_THREAD_LOCAL_MEM_SETTER(_mem_tracker, false);
+    // Destruct variables manually for counting memory usage into |_mem_tracker|
     _tablet_writer.reset();
     _mem_table.reset();
     _mem_table_sink.reset();
-    _flush_token.reset();
+    if (_load_spill_block_mgr != nullptr) {
+        // ignore the return status of clear_parent_path,
+        // because the spill blocks will be cleared by GC later.
+        (void)_load_spill_block_mgr->clear_parent_path();
+    }
+    {
+        // Take exclusive lock before resetting _flush_token to prevent race with cancel()
+        // and get_flush_token(), which may be accessing _flush_token concurrently.
+        std::unique_lock l(_cancel_lock);
+        _flush_token.reset();
+    }
     _tablet_schema.reset();
     _write_schema.reset();
     _merge_condition.clear();
+}
+
+void DeltaWriterImpl::close() {
+    SCOPED_THREAD_LOCAL_MEM_SETTER(_mem_tracker, false);
+    auto start_time = MonotonicNanos();
+    DeferOp defer([&] { ADD_COUNTER_RELAXED(_stats.close_time_ns, MonotonicNanos() - start_time); });
+    flush_and_wait();
+    release_resources();
 }
 
 std::vector<FileInfo> DeltaWriterImpl::files() const {
@@ -795,11 +844,8 @@ int64_t DeltaWriterImpl::num_rows() const {
 }
 
 int64_t DeltaWriterImpl::queueing_memtable_num() const {
-    if (_flush_token != nullptr) {
-        return _flush_token->get_stats().queueing_memtable_num;
-    } else {
-        return 0;
-    }
+    auto token = get_flush_token();
+    return token ? token->get_stats().queueing_memtable_num.load() : 0;
 }
 
 //// DeltaWriter
@@ -830,6 +876,14 @@ Status DeltaWriter::finish() {
 void DeltaWriter::close() {
     DCHECK_EQ(0, bthread_self()) << "Should not invoke DeltaWriter::close() in a bthread";
     _impl->close();
+}
+
+void DeltaWriter::flush_and_wait() {
+    _impl->flush_and_wait();
+}
+
+void DeltaWriter::release_resources() {
+    _impl->release_resources();
 }
 
 int64_t DeltaWriter::partition_id() const {
@@ -903,6 +957,10 @@ const FlushStatistic* DeltaWriter::get_flush_stats() const {
     return _impl->get_flush_stats();
 }
 
+std::shared_ptr<FlushToken> DeltaWriter::get_flush_token() const {
+    return _impl->get_flush_token();
+}
+
 bool DeltaWriter::has_spill_block() const {
     return _impl->has_spill_block();
 }
@@ -913,6 +971,14 @@ const DictColumnsValidMap* DeltaWriter::global_dict_columns_valid_info() const {
 
 const GlobalDictByNameMaps* DeltaWriter::global_dict_map() const {
     return _impl->global_dicts();
+}
+
+void DeltaWriter::set_already_finished(bool val) {
+    _impl->set_already_finished(val);
+}
+
+bool DeltaWriter::already_finished() const {
+    return _impl->already_finished();
 }
 
 ThreadPool* DeltaWriter::io_threads() {

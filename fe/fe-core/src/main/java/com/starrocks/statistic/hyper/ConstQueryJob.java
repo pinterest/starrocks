@@ -30,11 +30,11 @@ import java.util.Map;
 public class ConstQueryJob extends HyperQueryJob {
     private final Map<Long, Long> partitionRowCounts = Maps.newHashMap();
 
-    protected ConstQueryJob(ConnectContext context, Database db,
+    protected ConstQueryJob(ConnectContext context, long analyzeId, Database db,
                             Table table,
                             List<ColumnStats> columnStats,
                             List<Long> partitionIdList) {
-        super(context, db, table, columnStats, partitionIdList);
+        super(context, analyzeId, db, table, columnStats, partitionIdList);
         initPartitionRowCounts();
     }
 
@@ -44,7 +44,11 @@ public class ConstQueryJob extends HyperQueryJob {
             if (partition == null || !partition.hasData()) {
                 continue;
             }
-            partitionRowCounts.put(pid, partition.getRowCount());
+            long rowCount = partition.getRowCount();
+            if (rowCount <= 0) {
+                continue;
+            }
+            partitionRowCounts.put(pid, rowCount);
         }
     }
 

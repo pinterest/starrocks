@@ -205,8 +205,13 @@ public class TaskRun implements Comparable<TaskRun> {
         int defaultTimeoutS = Config.task_runs_timeout_second;
         if (properties != null) {
             for (Map.Entry<String, String> entry : properties.entrySet()) {
-                if (entry.getKey().equalsIgnoreCase(SessionVariable.QUERY_TIMEOUT)
-                        || entry.getKey().equalsIgnoreCase(SessionVariable.INSERT_TIMEOUT)) {
+                String key = entry.getKey();
+                // session variables are stored with a "session." prefix; strip it before matching
+                if (key.startsWith(PropertyAnalyzer.PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX)) {
+                    key = key.substring(PropertyAnalyzer.PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX.length());
+                }
+                if (key.equalsIgnoreCase(SessionVariable.QUERY_TIMEOUT)
+                        || key.equalsIgnoreCase(SessionVariable.INSERT_TIMEOUT)) {
                     try {
                         int timeout = Integer.parseInt(entry.getValue());
                         if (timeout > 0) {
@@ -276,12 +281,14 @@ public class TaskRun implements Comparable<TaskRun> {
         context.getState().reset();
         context.setQueryId(UUID.fromString(status.getQueryId()));
         context.setIsLastStmt(true);
+        context.setSingleStmt(true);
         context.resetSessionVariable();
-        switchUser(context);
 
         // NOTE: Ensure the thread local connect context is always the same with the newest ConnectContext.
         // NOTE: Ensure this thread local is removed after this method to avoid memory leak in JVM.
         context.setThreadLocalInfo();
+        // NOTE: The switchUser might depend on the thread-local context if it's LDAP user
+        switchUser(context);
         return context;
     }
 

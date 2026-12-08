@@ -40,7 +40,9 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
+import com.starrocks.common.util.concurrent.QueryableReentrantReadWriteLock;
 import com.starrocks.lake.LakeTablet;
 import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.server.GlobalStateMgr;
@@ -51,10 +53,11 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /*
@@ -71,7 +74,7 @@ public class TabletInvertedIndex implements MemoryTrackable {
     public static final TabletMeta NOT_EXIST_TABLET_META = new TabletMeta(NOT_EXIST_VALUE, NOT_EXIST_VALUE,
             NOT_EXIST_VALUE, NOT_EXIST_VALUE, NOT_EXIST_VALUE, TStorageMedium.HDD);
 
-    private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+    private final QueryableReentrantReadWriteLock lock = new QueryableReentrantReadWriteLock();
 
     // tablet id -> tablet meta
     private final Map<Long, TabletMeta> tabletMetaMap = new Long2ObjectOpenHashMap<>();
@@ -92,19 +95,19 @@ public class TabletInvertedIndex implements MemoryTrackable {
     }
 
     public void readLock() {
-        this.lock.readLock().lock();
+        lock.sharedLockDetectingSlowLock(Config.slow_lock_threshold_ms, TimeUnit.MILLISECONDS);
     }
 
     public void readUnlock() {
-        this.lock.readLock().unlock();
+        lock.sharedUnlock();
     }
 
     private void writeLock() {
-        this.lock.writeLock().lock();
+        lock.exclusiveLockDetectingSlowLock(Config.slow_lock_threshold_ms, TimeUnit.MILLISECONDS);
     }
 
     private void writeUnlock() {
-        this.lock.writeLock().unlock();
+        lock.exclusiveUnlock();
     }
 
     public Long getTabletIdByReplica(long replicaId) {
@@ -207,6 +210,44 @@ public class TabletInvertedIndex implements MemoryTrackable {
         markTabletForceDelete(tablet.getId(), tablet.getBackendIds());
     }
 
+    /**
+     * Batch mark tablets for force delete with a single write lock acquisition,
+     * reducing lock contention compared to calling markTabletForceDelete() in a loop.
+     */
+    public void markTabletsForceDelete(Collection<Tablet> tablets) {
+        if (tablets.isEmpty()) {
+            return;
+        }
+        // LakeTablet is managed by StarOS, no need to do this mark and clean up. A cluster does
+        // not mix LocalTablet and LakeTablet, so inspecting one tablet is enough to decide; bail
+        // out before taking the write lock when the batch belongs to a lake table.
+        if (tablets.iterator().next() instanceof LakeTablet) {
+            return;
+        }
+        // Resolve the backend ids BEFORE taking the write lock, like markTabletForceDelete(Tablet) does:
+        // LocalTablet.getBackendIds() acquires the per-tablet read lock, while the replica deletion paths
+        // take the tablet write lock first and this write lock second (LocalTablet.deleteReplicaByBackendId
+        // -> TabletInvertedIndex.deleteReplica). Reading the backend ids while holding this lock inverts
+        // that order and deadlocks the FE.
+        Map<Long, Set<Long>> tabletToBackendIds = Maps.newHashMapWithExpectedSize(tablets.size());
+        for (Tablet tablet : tablets) {
+            Set<Long> backendIds = tablet.getBackendIds();
+            if (backendIds.isEmpty()) {
+                continue;
+            }
+            tabletToBackendIds.put(tablet.getId(), backendIds);
+        }
+        if (tabletToBackendIds.isEmpty()) {
+            return;
+        }
+        writeLock();
+        try {
+            forceDeleteTablets.putAll(tabletToBackendIds);
+        } finally {
+            writeUnlock();
+        }
+    }
+
     public void eraseTabletForceDelete(long tabletId, long backendId) {
         writeLock();
         try {
@@ -227,22 +268,47 @@ public class TabletInvertedIndex implements MemoryTrackable {
         }
         writeLock();
         try {
-            Map<Long, Replica> replicas = replicaMetaTable.remove(tabletId);
-            if (replicas != null) {
-                for (Replica replica : replicas.values()) {
-                    replicaToTabletMap.remove(replica.getId());
-                }
-
-                for (long backendId : replicas.keySet()) {
-                    removeReplica(backingReplicaMetaTable, backendId, tabletId);
-                }
-            }
-            tabletMetaMap.remove(tabletId);
-
-            LOG.debug("delete tablet: {}", tabletId);
+            deleteTabletUnlocked(tabletId);
         } finally {
             writeUnlock();
         }
+    }
+
+    /**
+     * Batch delete tablets with a single lock acquisition, reducing lock contention
+     * compared to calling deleteTablet() in a loop.
+     */
+    public void deleteTablets(Collection<Long> tabletIds) {
+        if (GlobalStateMgr.isCheckpointThread()) {
+            return;
+        }
+        if (tabletIds.isEmpty()) {
+            return;
+        }
+        writeLock();
+        try {
+            for (long tabletId : tabletIds) {
+                deleteTabletUnlocked(tabletId);
+            }
+        } finally {
+            writeUnlock();
+        }
+    }
+
+    private void deleteTabletUnlocked(long tabletId) {
+        Map<Long, Replica> replicas = replicaMetaTable.remove(tabletId);
+        if (replicas != null) {
+            for (Replica replica : replicas.values()) {
+                replicaToTabletMap.remove(replica.getId());
+            }
+
+            for (long backendId : replicas.keySet()) {
+                removeReplica(backingReplicaMetaTable, backendId, tabletId);
+            }
+        }
+        tabletMetaMap.remove(tabletId);
+
+        LOG.debug("delete tablet: {}", tabletId);
     }
 
     // Only for test

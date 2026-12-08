@@ -4,6 +4,8 @@ displayed_sidebar: docs
 
 # CREATE MATERIALIZED VIEW
 
+import MVWarehouse from '../../../_assets/commonMarkdown/mv_warehouse.mdx'
+
 ## 説明
 
 マテリアライズドビューを作成します。マテリアライズドビューの使用方法については、[同期マテリアライズドビュー](../../../using_starrocks/Materialized_view-single_table.md)および[非同期マテリアライズドビュー](../../../using_starrocks/async_mv/Materialized_view.md)を参照してください。
@@ -42,7 +44,7 @@ AS
 
 マテリアライズドビューの名前。命名要件は次のとおりです。
 
-- 名前は文字 (a-z または A-Z)、数字 (0-9)、またはアンダースコア (\_) で構成され、文字で始まる必要があります。
+- 名前は文字 (a-z または A-Z)、数字 (0-9)、またはアンダースコア (`_`) で構成され、文字で始まる必要があります。
 - 名前の長さは64文字を超えてはなりません。
 - 名前は大文字と小文字を区別します。
 
@@ -185,7 +187,7 @@ AS
 
 マテリアライズドビューの名前。命名要件は次のとおりです。
 
-- 名前は文字 (a-z または A-Z)、数字 (0-9)、またはアンダースコア (\_) で構成され、文字で始まる必要があります。
+- 名前は文字 (a-z または A-Z)、数字 (0-9)、またはアンダースコア (`_`) で構成され、文字で始まる必要があります。
 - 名前の長さは64文字を超えてはなりません。
 - 名前は大文字と小文字を区別します。
 
@@ -244,7 +246,8 @@ AS
 
 > **注意**
 >
-> 非同期マテリアライズドビューを作成する際、`distribution_desc`または`refresh_scheme`のいずれか、または両方を指定する必要があります。
+> - 非同期マテリアライズドビューを作成する際、`distribution_desc`または`refresh_scheme`のいずれか、または両方を指定する必要があります。
+> - 外部テーブルのマテリアライズドビューは、**ベーステーブルのデータ変更によってトリガーされる**自動リフレッシュをサポートしていません。**非同期の定期**リフレッシュと手動リフレッシュのみをサポートします。
 
 非同期マテリアライズドビューのリフレッシュ戦略。有効な値:
 
@@ -336,7 +339,7 @@ SHOW CREATE MATERIALIZED VIEW <mv_name>;
 ALTER MATERIALIZED VIEW <mv_name> SET ("bloom_filter_columns" = "");  
 ```
 
-**PROPERTIES** (オプション)
+#### PROPERTIES (オプション)
 
 非同期マテリアライズドビューのプロパティ。既存のマテリアライズドビューのプロパティを変更するには、[ALTER MATERIALIZED VIEW](ALTER_MATERIALIZED_VIEW.md)を使用できます。
 
@@ -409,6 +412,8 @@ ALTER MATERIALIZED VIEW <mv_name> SET ("bloom_filter_columns" = "");
     - Rangeパーティションのマテリアライズドビューについては、StarRocksはFEのパーティション剪定機能を使用してパーティションをフィルタリングおよび削除することのみができます。パーティション剪定でサポートされていない述語に対応するパーティションは、フィルタリングおよび削除できません。
 
   共通パーティション式TTLと`force_mv`セマンティクスの詳細なガイダンスについては、[例6](#例)を参照してください。
+
+<MVWarehouse />
 
 **query_statement** (必須)
 
@@ -827,7 +832,7 @@ PROPERTIES (
 -- lo_custkeyでソートされた非パーティション化されたマテリアライズドビューを作成
 CREATE MATERIALIZED VIEW lo_mv1
 DISTRIBUTED BY HASH(`lo_orderkey`)
-ORDER BY `lo_custkey`
+ORDER BY (`lo_custkey`)
 REFRESH ASYNC
 AS
 select
@@ -847,7 +852,7 @@ group by lo_orderkey, lo_custkey
 CREATE MATERIALIZED VIEW lo_mv2
 PARTITION BY `lo_orderdate`
 DISTRIBUTED BY HASH(`lo_orderkey`)
-ORDER BY `lo_custkey`
+ORDER BY (`lo_custkey`)
 REFRESH ASYNC START('2023-07-01 10:00:00') EVERY (interval 1 day)
 AS
 select
@@ -1037,7 +1042,7 @@ AS SELECT * from t1;
 CREATE MATERIALIZED VIEW lo_mv2
 PARTITION BY `lo_orderdate`
 DISTRIBUTED BY HASH(`lo_orderkey`)
-ORDER BY `lo_custkey`
+ORDER BY (`lo_custkey`)
 REFRESH ASYNC START('2023-07-01 10:00:00') EVERY (interval 1 day)
 AS
 select

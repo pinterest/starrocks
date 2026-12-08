@@ -30,6 +30,9 @@
 #include "storage/lake/compaction_policy.h"
 #include "storage/lake/compaction_scheduler.h"
 #include "storage/lake/compaction_task.h"
+#include "storage/lake/local_pk_index_manager.h"
+#include "storage/lake/metacache.h"
+#include "storage/lake/options.h"
 #include "storage/lake/tablet.h"
 #include "storage/lake/transactions.h"
 #include "storage/lake/update_manager.h"
@@ -68,10 +71,6 @@ ThreadPool* drop_table_thread_pool(ExecEnv* env) {
 
 ThreadPool* vacuum_thread_pool(ExecEnv* env) {
     return get_thread_pool(env, TTaskType::RELEASE_SNAPSHOT);
-}
-
-ThreadPool* get_tablet_stats_thread_pool(ExecEnv* env) {
-    return get_thread_pool(env, TTaskType::UPDATE_TABLET_META_INFO);
 }
 
 int get_num_publish_queued_tasks(void*) {
@@ -126,6 +125,21 @@ std::string txn_info_string(const TxnInfoPB& info) {
 
 } // namespace
 
+// Get txn_ids string from request (compatible with both new and old FE versions)
+// New FE uses txn_infos field, old FE uses deprecated txn_ids field
+std::string get_txn_ids_string(const PublishVersionRequest* request) {
+    if (request->txn_infos_size() > 0) {
+        std::vector<int64_t> ids;
+        ids.reserve(request->txn_infos_size());
+        for (const auto& info : request->txn_infos()) {
+            ids.push_back(info.txn_id());
+        }
+        return JoinInts(ids, ",");
+    } else {
+        return JoinInts(request->txn_ids(), ",");
+    }
+}
+
 using BThreadCountDownLatch = GenericCountDownLatch<bthread::Mutex, bthread::ConditionVariable>;
 
 LakeServiceImpl::LakeServiceImpl(ExecEnv* env, lake::TabletManager* tablet_mgr) : _env(env), _tablet_mgr(tablet_mgr) {}
@@ -166,9 +180,8 @@ void LakeServiceImpl::publish_version(::google::protobuf::RpcController* control
     bthread::Mutex response_mtx;
     scoped_refptr<Trace> trace_gurad = scoped_refptr<Trace>(new Trace());
     Trace* trace = trace_gurad.get();
-    TRACE_TO(trace, "got request. txn_ids=$0 base_version=$1 new_version=$2 #tablets=$3",
-             JoinInts(request->txn_ids(), ","), request->base_version(), request->new_version(),
-             request->tablet_ids_size());
+    TRACE_TO(trace, "got request. txn_ids=$0 base_version=$1 new_version=$2 #tablets=$3", get_txn_ids_string(request),
+             request->base_version(), request->new_version(), request->tablet_ids_size());
 
     Status::OK().to_protobuf(response->mutable_status());
     std::unordered_set<int64> rebuild_pindex_tablets;
@@ -240,11 +253,11 @@ void LakeServiceImpl::publish_version(::google::protobuf::RpcController* control
                             response->mutable_tablet_row_nums()->insert({tablet_id, row_nums});
                         }
                     } else {
-                        g_publish_version_failed_tasks << 1;
                         if (res.status().is_resource_busy()) {
                             VLOG(2) << "Fail to publish version: " << res.status() << ". tablet_id=" << tablet_id
                                     << " txns=" << JoinMapped(txns, txn_info_string, ",") << " version=" << new_version;
                         } else {
+                            g_publish_version_failed_tasks << 1;
                             LOG(WARNING) << "Fail to publish version: " << res.status() << ". tablet_id=" << tablet_id
                                          << " txn_ids=" << JoinMapped(txns, txn_info_string, ",")
                                          << " version=" << new_version;
@@ -273,7 +286,7 @@ void LakeServiceImpl::publish_version(::google::protobuf::RpcController* control
         if (!st.ok()) {
             g_publish_version_failed_tasks << 1;
             LOG(WARNING) << "Fail to submit publish version task: " << st << ". tablet_id=" << tablet_id
-                         << " txn_ids=" << JoinInts(request->txn_ids(), ",");
+                         << " txn_ids=" << get_txn_ids_string(request);
             std::lock_guard l(response_mtx);
             response->add_failed_tablets(tablet_id);
             st.to_protobuf(response->mutable_status());
@@ -285,10 +298,10 @@ void LakeServiceImpl::publish_version(::google::protobuf::RpcController* control
     auto cost = butil::gettimeofday_us() - start_ts;
     auto is_slow = cost >= config::lake_publish_version_slow_log_ms * 1000;
     if (config::lake_enable_publish_version_trace_log && is_slow) {
-        LOG(INFO) << "Published txns=" << JoinInts(request->txn_ids(), ",") << ". cost=" << cost << "us\n"
+        LOG(INFO) << "Published txns=" << get_txn_ids_string(request) << ". cost=" << cost << "us\n"
                   << trace->DumpToString();
     } else if (is_slow) {
-        LOG(INFO) << "Published txns=" << JoinInts(request->txn_ids(), ",")
+        LOG(INFO) << "Published txns=" << get_txn_ids_string(request)
                   << ". tablets=" << JoinInts(request->tablet_ids(), ",") << " cost=" << cost
                   << "us, trace: " << trace->MetricsAsJSON();
     }
@@ -423,15 +436,16 @@ void LakeServiceImpl::abort_txn(::google::protobuf::RpcController* controller,
     brpc::ClosureGuard guard(done);
     (void)controller;
 
+    const std::string reason("transaction aborted via LakeService rpc");
     LOG(INFO) << "Aborting transactions. request=" << request->DebugString();
 
     // Cancel active tasks.
     if (LoadChannelMgr* load_mgr = _env->load_channel_mgr(); load_mgr != nullptr) {
         for (auto& txn_id : request->txn_ids()) { // For request sent by and older version FE
-            load_mgr->abort_txn(txn_id);
+            load_mgr->abort_txn(txn_id, reason);
         }
         for (auto& txn_info : request->txn_infos()) { // For request sent by a new version FE
-            load_mgr->abort_txn(txn_info.txn_id());
+            load_mgr->abort_txn(txn_info.txn_id(), reason);
         }
     }
 
@@ -723,9 +737,10 @@ void LakeServiceImpl::get_tablet_stats(::google::protobuf::RpcController* contro
         cntl->SetFailed("missing tablet_infos");
         return;
     }
-    auto thread_pool = get_tablet_stats_thread_pool(_env);
+    auto thread_pool = _env->lake_metadata_fetch_thread_pool();
+    TEST_SYNC_POINT_CALLBACK("LakeServiceImpl::get_tablet_stats:thread_pool", &thread_pool);
     if (UNLIKELY(thread_pool == nullptr)) {
-        cntl->SetFailed("thread pool is null");
+        cntl->SetFailed("lake metadata fetch thread pool is null");
         return;
     }
     // The magic number "10" is just a random chosen number, feel free to change it if you have a better choice.
@@ -747,23 +762,68 @@ void LakeServiceImpl::get_tablet_stats(::google::protobuf::RpcController* contro
                         return;
                     }
 
-                    auto tablet_metadata = _tablet_mgr->get_tablet_metadata(tablet_id, version, /*fill_cache=*/false);
+                    auto task_start_us = butil::gettimeofday_us();
+
+                    // Don't fill meta cache to avoid polluting the cache
+                    lake::CacheOptions cache_opts{.fill_meta_cache = false, .fill_data_cache = true};
+                    auto tablet_metadata = _tablet_mgr->get_tablet_metadata(tablet_id, version, cache_opts);
                     if (!tablet_metadata.ok()) {
                         LOG(WARNING) << "Fail to get tablet metadata. tablet_id: " << tablet_id
                                      << ", version: " << version << ", error: " << tablet_metadata.status();
                         return;
                     }
 
+                    // Determine if this is a primary-key tablet.  Only PK tablets maintain delete vectors
+                    // (delvec), so calling get_rowset_num_deletes() for non-PK tablets is wasteful.
+                    const bool is_pk_tablet = (*tablet_metadata)->schema().keys_type() == PRIMARY_KEYS;
+                    const bool accurate_mode = is_pk_tablet && config::lake_enable_accurate_pk_row_count;
+                    const int num_rowsets = (*tablet_metadata)->rowsets_size();
+
                     int64_t num_rows = 0;
                     int64_t data_size = 0;
                     for (const auto& rowset : (*tablet_metadata)->rowsets()) {
-                        size_t num_deletes =
-                                _tablet_mgr->update_mgr()->get_rowset_num_deletes(tablet_id, version, rowset);
-                        num_rows += rowset.num_rows() - num_deletes;
+                        int64_t num_deletes = 0;
+                        if (is_pk_tablet) {
+                            if (accurate_mode) {
+                                // Accurate mode (default): fetch delete vectors from object storage.
+                                // Reuses the already-loaded tablet metadata to avoid repeated loads per segment.
+                                num_deletes = static_cast<int64_t>(
+                                        _tablet_mgr->update_mgr()->get_rowset_num_deletes(**tablet_metadata, rowset));
+                            } else {
+                                // Approximate mode: prefer the pre-stored num_dels field in rowset
+                                // metadata. This avoids additional I/O while still providing a reasonable estimate.
+                                // Rows deleted but not yet compacted may be slightly overcounted.
+                                if (rowset.has_num_dels()) {
+                                    num_deletes = rowset.num_dels();
+                                } else {
+                                    // Fallback for old metadata without num_dels.
+                                    num_deletes =
+                                            static_cast<int64_t>(_tablet_mgr->update_mgr()->get_rowset_num_deletes(
+                                                    **tablet_metadata, rowset));
+                                }
+                            }
+                        }
+                        // For non-PK tablets, num_deletes stays 0: they have no delete vectors.
+                        // Clamp to avoid negative contribution when approximate num_dels overcounts.
+                        int64_t rowset_live_rows = rowset.num_rows() - num_deletes;
+                        if (UNLIKELY(rowset_live_rows < 0)) {
+                            rowset_live_rows = 0;
+                        }
+                        num_rows += rowset_live_rows;
                         data_size += rowset.data_size();
                     }
                     for (const auto& [_, file] : (*tablet_metadata)->delvec_meta().version_to_file()) {
                         data_size += file.size();
+                    }
+
+                    auto elapsed_ms = (butil::gettimeofday_us() - task_start_us) / 1000;
+                    if (elapsed_ms >= config::lake_tablet_stat_slow_log_ms) {
+                        TEST_SYNC_POINT_CALLBACK("LakeServiceImpl::get_tablet_stats:slow_log", nullptr);
+                        LOG(WARNING) << "Slow tablet stat collection. tablet_id: " << tablet_id
+                                     << ", version: " << version << ", is_pk_tablet: " << is_pk_tablet
+                                     << ", accurate_mode: " << accurate_mode << ", num_rowsets: " << num_rowsets
+                                     << ", num_rows: " << num_rows << ", data_size: " << data_size
+                                     << ", elapsed_ms: " << elapsed_ms;
                     }
 
                     std::lock_guard l(response_mtx);
@@ -953,11 +1013,22 @@ void LakeServiceImpl::vacuum(::google::protobuf::RpcController* controller, cons
 
     TEST_SYNC_POINT("LakeServiceImpl::vacuum:2");
 
+    // Anchor the deadline at the time the request is received: the FE caller waits at most
+    // |timeout_ms| from now, so once the deadline passes (whether the task waited in the
+    // thread pool queue or is in the middle of vacuuming) the task aborts itself instead of
+    // keeping a vacuum worker occupied for a response nobody reads. Requests without the
+    // field (older FE versions) carry no deadline and run to completion as before, and
+    // setting |lake_vacuum_enable_task_timeout| to false disables the deadline entirely.
+    int64_t deadline_ms = 0;
+    if (config::lake_vacuum_enable_task_timeout && request->has_timeout_ms() && request->timeout_ms() > 0) {
+        deadline_ms = butil::gettimeofday_ms() + request->timeout_ms();
+    }
+
     auto latch = BThreadCountDownLatch(1);
     auto task = std::make_shared<CancellableRunnable>(
             [&] {
                 DeferOp defer([&] { latch.count_down(); });
-                lake::vacuum(_tablet_mgr, *request, response);
+                lake::vacuum(_tablet_mgr, *request, response, deadline_ms);
             },
             [&] {
                 Status st = Status::Cancelled("vacuum task has been cancelled");
@@ -1004,6 +1075,351 @@ void LakeServiceImpl::vacuum_full(::google::protobuf::RpcController* controller,
     }
 
     latch.wait();
+}
+
+// Check missing files, like segment, delete vector, pk index sst, cols file
+static Status check_missing_files(const TabletMetadata& metadata, const lake::TabletManager* tablet_mgr,
+                                  ::starrocks::TabletMetadataEntry* entry,
+                                  std::unordered_set<std::string>& known_existing_files,
+                                  std::unordered_set<std::string>& known_missing_files) {
+    std::unordered_set<std::string> missing_files;
+    std::shared_ptr<FileSystem> fs = nullptr;
+    auto check_file = [&](const std::string& path, const std::string& filename) -> Status {
+        if (known_existing_files.count(filename)) {
+            return Status::OK();
+        }
+        if (known_missing_files.count(filename)) {
+            missing_files.emplace(filename);
+            return Status::OK();
+        }
+        if (fs == nullptr) {
+            ASSIGN_OR_RETURN(fs, FileSystem::CreateSharedFromString(path));
+        }
+        auto st = fs->path_exists(path);
+        if (st.is_not_found()) {
+            known_missing_files.emplace(filename);
+            missing_files.emplace(filename);
+        } else if (!st.ok()) {
+            return st;
+        } else {
+            known_existing_files.emplace(filename);
+        }
+        return Status::OK();
+    };
+
+    auto tablet_id = metadata.id();
+
+    // segment
+    for (const auto& rowset : metadata.rowsets()) {
+        for (const auto& seg_name : rowset.segments()) {
+            RETURN_IF_ERROR(check_file(tablet_mgr->segment_location(tablet_id, seg_name), seg_name));
+        }
+    }
+
+    // delete vector
+    if (metadata.has_delvec_meta()) {
+        for (const auto& [_, file_meta] : metadata.delvec_meta().version_to_file()) {
+            RETURN_IF_ERROR(check_file(tablet_mgr->delvec_location(tablet_id, file_meta.name()), file_meta.name()));
+        }
+    }
+
+    // pk index sst
+    if (metadata.has_sstable_meta()) {
+        for (const auto& sst : metadata.sstable_meta().sstables()) {
+            RETURN_IF_ERROR(check_file(tablet_mgr->sst_location(tablet_id, sst.filename()), sst.filename()));
+        }
+    }
+
+    // cols
+    if (metadata.has_dcg_meta()) {
+        for (const auto& [_, dcg_ver] : metadata.dcg_meta().dcgs()) {
+            for (const auto& filename : dcg_ver.column_files()) {
+                RETURN_IF_ERROR(check_file(tablet_mgr->segment_location(tablet_id, filename), filename));
+            }
+        }
+    }
+
+    for (const auto& filename : missing_files) {
+        entry->add_missing_files(filename);
+    }
+    return Status::OK();
+}
+
+// Get metadatas for a list of tablets within a specified version range.
+// This function supports concurrent processing of tablet metadata fetch tasks.
+void LakeServiceImpl::get_tablet_metadatas(::google::protobuf::RpcController* controller,
+                                           const ::starrocks::GetTabletMetadatasRequest* request,
+                                           ::starrocks::GetTabletMetadatasResponse* response,
+                                           ::google::protobuf::Closure* done) {
+    brpc::ClosureGuard guard(done);
+
+    if (request->tablet_ids_size() == 0) {
+        Status::InvalidArgument("missing tablet_ids").to_protobuf(response->mutable_status());
+        return;
+    }
+    if (!request->has_max_version()) {
+        Status::InvalidArgument("missing max_version").to_protobuf(response->mutable_status());
+        return;
+    }
+    if (!request->has_min_version()) {
+        Status::InvalidArgument("missing min_version").to_protobuf(response->mutable_status());
+        return;
+    }
+    if (request->max_version() < request->min_version()) {
+        Status::InvalidArgument("max_version should be >= min_version").to_protobuf(response->mutable_status());
+        return;
+    }
+    auto thread_pool = _env->lake_metadata_fetch_thread_pool();
+    TEST_SYNC_POINT_CALLBACK("LakeServiceImpl::get_tablet_metadatas:thread_pool", &thread_pool);
+    if (UNLIKELY(thread_pool == nullptr)) {
+        Status::ServiceUnavailable("lake metadata fetch thread pool is null").to_protobuf(response->mutable_status());
+        return;
+    }
+
+    Status::OK().to_protobuf(response->mutable_status());
+    auto latch = BThreadCountDownLatch(request->tablet_ids_size());
+    int64_t max_version = request->max_version();
+    int64_t min_version = request->min_version();
+    bool enable_check_missing_files = request->has_check_missing_files() && request->check_missing_files();
+
+    response->mutable_tablet_results()->Reserve(request->tablet_ids_size());
+    for (int i = 0; i < request->tablet_ids_size(); ++i) {
+        response->add_tablet_results();
+    }
+
+    // traverse each tablet_id and submit get tablet metadatas task
+    for (int i = 0; i < request->tablet_ids_size(); ++i) {
+        auto tablet_id = request->tablet_ids(i);
+        auto* tablet_result = response->mutable_tablet_results(i);
+        tablet_result->set_tablet_id(tablet_id);
+
+        auto task = std::make_shared<CancellableRunnable>(
+                [&, tablet_id, max_version, min_version, tablet_result] {
+                    DeferOp defer([&] { latch.count_down(); });
+
+                    // Cache file existence check results across versions to avoid redundant
+                    // object storage accesses. Higher versions are built on lower versions,
+                    // so files in higher versions are very likely present in lower versions too.
+                    std::unordered_set<std::string> known_existing_files;
+                    std::unordered_set<std::string> known_missing_files;
+
+                    // get tablet metadatas within the specified version range
+                    for (int64_t version = max_version; version >= min_version; --version) {
+                        // don't fill meta cache to avoid polluting the cache
+                        lake::CacheOptions cache_opts{.fill_meta_cache = false, .fill_data_cache = true};
+                        auto tablet_metadata_or = _tablet_mgr->get_tablet_metadata(tablet_id, version, cache_opts);
+                        const auto& st = tablet_metadata_or.status();
+                        if (st.ok()) {
+                            const auto& tablet_metadata = tablet_metadata_or.value();
+                            auto* entry = tablet_result->add_metadata_entries();
+                            entry->mutable_metadata()->CopyFrom(*tablet_metadata);
+
+                            if (enable_check_missing_files) {
+                                auto check_st = check_missing_files(*tablet_metadata, _tablet_mgr, entry,
+                                                                    known_existing_files, known_missing_files);
+                                if (!check_st.ok()) {
+                                    check_st.to_protobuf(tablet_result->mutable_status());
+                                    return;
+                                }
+                            }
+                        } else if (!st.is_not_found()) {
+                            st.to_protobuf(tablet_result->mutable_status());
+                            return;
+                        }
+                    }
+
+                    if (tablet_result->metadata_entries_size() > 0) {
+                        Status::OK().to_protobuf(tablet_result->mutable_status());
+                    } else {
+                        auto st = Status::NotFound(fmt::format("tablet {} metadata not found in version range [{}, {}]",
+                                                               tablet_id, min_version, max_version));
+                        st.to_protobuf(tablet_result->mutable_status());
+                    }
+                },
+                [&, tablet_id, tablet_result] {
+                    auto st = Status::Cancelled(
+                            fmt::format("get tablet metadatas task has been cancelled. tablet: {}", tablet_id));
+                    st.to_protobuf(tablet_result->mutable_status());
+                    latch.count_down();
+                });
+
+        auto st = thread_pool->submit(std::move(task));
+        if (!st.ok()) {
+            st.to_protobuf(tablet_result->mutable_status());
+            latch.count_down();
+        }
+    }
+
+    latch.wait();
+
+    // add a warning log if any tablets fail, show the first 10 failed tablets
+    std::vector<std::string> messages;
+    size_t failed_count = 0;
+    for (const auto& tm : response->tablet_results()) {
+        if (tm.status().status_code() != 0) {
+            ++failed_count;
+            if (messages.size() < 10) {
+                std::string error_msg;
+                for (const auto& msg : tm.status().error_msgs()) {
+                    error_msg += msg;
+                }
+                messages.emplace_back(fmt::format("{{tablet_id: {}, status_code: {}, error_msg: {}}}", tm.tablet_id(),
+                                                  tm.status().status_code(), error_msg));
+            }
+        }
+    }
+    if (!messages.empty()) {
+        LOG(WARNING) << "Get tablet metadatas failed for " << failed_count << " tablets, the first " << messages.size()
+                     << " tablets: [" << JoinStrings(messages, "; ") << "]";
+    }
+}
+
+// clean up before repairing tablet metadata
+// 1. drop local data cache
+// 2. drop meta cache
+// 3. clear primary key index
+Status LakeServiceImpl::_cleanup_before_repair(const ::starrocks::RepairTabletMetadataRequest* request) {
+    // all tablets share the same version
+    int64_t version = 0;
+    for (const auto& metadata_pb : request->tablet_metadatas()) {
+        auto tablet_id = metadata_pb.id();
+        version = metadata_pb.version();
+        auto tablet_metadata_location = _tablet_mgr->tablet_metadata_location(tablet_id, version);
+
+        // drop local data cache
+        auto st = _tablet_mgr->drop_local_cache(tablet_metadata_location);
+        RETURN_IF(!st.ok() && !st.is_not_found(), st);
+
+        // drop meta cache
+        _tablet_mgr->metacache()->erase(tablet_metadata_location);
+
+        // clear primary key index
+        if (metadata_pb.schema().keys_type() == PRIMARY_KEYS) {
+            // remove from memory
+            _tablet_mgr->update_mgr()->unload_and_remove_primary_index(tablet_id);
+            auto persistent_index_type = metadata_pb.persistent_index_type();
+
+            // cloud native pk index does not need to rebuild
+            if (persistent_index_type == PersistentIndexTypePB::LOCAL) {
+                st = lake::LocalPkIndexManager::clear_persistent_index(tablet_id);
+                RETURN_IF(!st.ok() && !st.is_not_found(), st);
+            }
+        }
+    }
+
+    return Status::OK();
+}
+
+// Repair tablet metadata for all tablets in one physical partition.
+// 1. Receive a list of tablet metadatas sent from FE, check tablet metadatas.
+// 2. Do some cleanup work, such as drop cache, clear primary key index.
+// 3. Put the new metadatas through the tablet manager.
+// This function supports concurrent processing of tablet metadata repair tasks.
+void LakeServiceImpl::repair_tablet_metadata(::google::protobuf::RpcController* controller,
+                                             const ::starrocks::RepairTabletMetadataRequest* request,
+                                             ::starrocks::RepairTabletMetadataResponse* response,
+                                             ::google::protobuf::Closure* done) {
+    brpc::ClosureGuard guard(done);
+    Status::OK().to_protobuf(response->mutable_status());
+
+    // 1. check tablet metadatas
+    if (request->tablet_metadatas_size() == 0) {
+        Status::InvalidArgument("missing tablet_metadatas").to_protobuf(response->mutable_status());
+        return;
+    }
+
+    std::unordered_set<int64_t> tablet_ids;
+    int64_t version = 0;
+    for (const auto& metadata_pb : request->tablet_metadatas()) {
+        // check metadata have the same version
+        if (version == 0) {
+            version = metadata_pb.version();
+            if (version <= 0) {
+                Status::InvalidArgument(fmt::format("invalid version: {}", version))
+                        .to_protobuf(response->mutable_status());
+                return;
+            }
+        } else if (version != metadata_pb.version()) {
+            Status::InvalidArgument("tablet metadatas should have the same version")
+                    .to_protobuf(response->mutable_status());
+            return;
+        }
+
+        // check duplicated tablet
+        if (!tablet_ids.insert(metadata_pb.id()).second) {
+            Status::InvalidArgument(fmt::format("duplicated tablet id: {}", metadata_pb.id()))
+                    .to_protobuf(response->mutable_status());
+            return;
+        }
+    }
+
+    auto thread_pool = publish_version_thread_pool(_env);
+    if (UNLIKELY(thread_pool == nullptr)) {
+        Status::ServiceUnavailable("publish version thread pool is null").to_protobuf(response->mutable_status());
+        return;
+    }
+
+    // 2. do some cleanup before repairing tablet metadata, such as drop local data cache and meta cache
+    auto st = _cleanup_before_repair(request);
+    if (!st.ok()) {
+        // cleanup failure will affect correctness, so the rpc should fail immediately when cleanup fails
+        st.to_protobuf(response->mutable_status());
+        return;
+    }
+
+    // 3. put new tablet metadatas
+    // traverse each tablet metadata and submit put tablet metadata task
+    auto latch = BThreadCountDownLatch(request->tablet_metadatas_size());
+    response->mutable_tablet_repair_statuses()->Reserve(request->tablet_metadatas_size());
+    for (const auto& metadata_pb : request->tablet_metadatas()) {
+        auto tablet_id = metadata_pb.id();
+
+        auto* repair_status = response->add_tablet_repair_statuses();
+        repair_status->set_tablet_id(tablet_id);
+
+        auto task = std::make_shared<CancellableRunnable>(
+                [&, metadata_pb, repair_status] {
+                    DeferOp defer([&] { latch.count_down(); });
+                    auto metadata_ptr = std::make_shared<const TabletMetadataPB>(metadata_pb);
+                    auto st = _tablet_mgr->put_tablet_metadata(metadata_ptr);
+                    st.to_protobuf(repair_status->mutable_status());
+                },
+                [&, tablet_id, repair_status] {
+                    auto st = Status::Cancelled(
+                            fmt::format("repair tablet metadata task has been cancelled. tablet: {}", tablet_id));
+                    st.to_protobuf(repair_status->mutable_status());
+                    latch.count_down();
+                });
+
+        auto st = thread_pool->submit(std::move(task));
+        if (!st.ok()) {
+            st.to_protobuf(repair_status->mutable_status());
+            latch.count_down();
+        }
+    }
+
+    latch.wait();
+
+    // add a warning log if any tablets fail, at most 10 failed tablets
+    std::vector<std::string> messages;
+    size_t failed_count = 0;
+    for (const auto& tr : response->tablet_repair_statuses()) {
+        if (tr.status().status_code() != 0) {
+            ++failed_count;
+            if (messages.size() < 10) {
+                std::string error_msg;
+                for (const auto& msg : tr.status().error_msgs()) {
+                    error_msg += msg;
+                }
+                messages.emplace_back(fmt::format("{{tablet_id: {}, status_code: {}, error_msg: {}}}", tr.tablet_id(),
+                                                  tr.status().status_code(), error_msg));
+            }
+        }
+    }
+    if (!messages.empty()) {
+        LOG(WARNING) << "Repair tablet metadata failed for " << failed_count << " tablets, the first "
+                     << messages.size() << " tablets: [" << JoinStrings(messages, "; ") << "]";
+    }
 }
 
 } // namespace starrocks

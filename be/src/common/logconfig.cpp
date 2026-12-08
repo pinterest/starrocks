@@ -27,6 +27,7 @@
 #include <mutex>
 
 #include "common/config.h"
+#include "common/process_exit.h"
 #include "gutil/endian.h"
 #include "gutil/stringprintf.h"
 #include "gutil/sysinfo.h"
@@ -90,6 +91,7 @@ static void dump_trace_info() {
         auto query_id = CurrentThread::current().query_id();
         auto fragment_instance_id = CurrentThread::current().fragment_instance_id();
         const std::string& custom_coredump_msg = CurrentThread::current().get_custom_coredump_msg();
+        int32_t plan_node_id = CurrentThread::current().plan_node_id();
         const uint32_t MAX_BUFFER_SIZE = 512;
         char buffer[MAX_BUFFER_SIZE] = {};
 
@@ -102,6 +104,7 @@ static void dump_trace_info() {
         res = sprintf(buffer + res, ", ") + res;
         res = sprintf(buffer + res, "fragment_instance:") + res;
         res = print_unique_id(buffer + res, fragment_instance_id) + res;
+        res = sprintf(buffer + res, ", plan_node_id:%d", plan_node_id) + res;
         res = sprintf(buffer + res, "\n") + res;
 
         // print for lake filename
@@ -160,6 +163,8 @@ static void dontdump_unused_pages() {
 static void failure_handler_after_output_log() {
     static bool start_dump = false;
     if (!start_dump && config::enable_core_file_size_optimization && base::get_cur_core_file_limit() != 0) {
+        set_process_is_crashing();
+
         ExecEnv::GetInstance()->try_release_resource_before_core_dump();
         CacheEnv::GetInstance()->try_release_resource_before_core_dump();
         dontdump_unused_pages();

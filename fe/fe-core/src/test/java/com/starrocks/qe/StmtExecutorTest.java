@@ -14,7 +14,11 @@
 
 package com.starrocks.qe;
 
+import com.starrocks.common.Config;
+import com.starrocks.common.util.ProfileManager;
+import com.starrocks.common.util.RuntimeProfile;
 import com.starrocks.mysql.MysqlSerializer;
+import com.starrocks.proto.PQueryStatistics;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.parser.AstBuilder;
@@ -131,5 +135,113 @@ public class StmtExecutorTest {
         Assertions.assertEquals("Delete", executor.getExecType());
         Assertions.assertTrue(executor.isExecLoadType());
         Assertions.assertEquals(ConnectContext.get().getSessionVariable().getInsertTimeoutS(), executor.getExecTimeout());
+    }
+
+    @Test
+    public void testExecTimeout() {
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        ConnectContext.threadLocalInfo.set(ctx);
+
+        {
+            StatementBase stmt = SqlParser.parseSingleStatement("select * from t1", SqlModeHelper.MODE_DEFAULT);
+            StmtExecutor executor = new StmtExecutor(new ConnectContext(), stmt);
+            Assertions.assertEquals(ctx.getSessionVariable().getQueryTimeoutS(), executor.getExecTimeout());
+        }
+        {
+            StatementBase stmt = SqlParser.parseSingleStatement("analyze table t1", SqlModeHelper.MODE_DEFAULT);
+            StmtExecutor executor = new StmtExecutor(new ConnectContext(), stmt);
+            Assertions.assertEquals(Config.statistic_collect_query_timeout, executor.getExecTimeout());
+        }
+        {
+            StatementBase stmt = SqlParser.parseSingleStatement("create table t2 as select * from t1",
+                    SqlModeHelper.MODE_DEFAULT);
+            StmtExecutor executor = new StmtExecutor(new ConnectContext(), stmt);
+            Assertions.assertEquals(ctx.getSessionVariable().getInsertTimeoutS(), executor.getExecTimeout());
+        }
+    }
+
+    @Test
+    public void testGetRedactedOriginStmtInStringScenarios() {
+        // Case 1: Plain SQL should not be rewritten.
+        StatementBase plainStmt = SqlParser.parseSingleStatement("SELECT * FROM t0 WHERE id = 1",
+                SqlModeHelper.MODE_DEFAULT);
+        StmtExecutor plainExecutor = new StmtExecutor(UtFrameUtils.createDefaultCtx(), plainStmt);
+        Assertions.assertEquals("SELECT * FROM t0 WHERE id = 1", plainExecutor.getRedactedOriginStmtInString());
+
+        // Case 2: FILES credentials should be redacted.
+        StatementBase filesStmt = SqlParser.parseSingleStatement(
+                "SELECT * FROM FILES(\"path\"=\"s3://bucket/data.parquet\", " +
+                        "\"aws.s3.secret_key\"=\"RETRY_SECRET\")",
+                SqlModeHelper.MODE_DEFAULT);
+        StmtExecutor filesExecutor = new StmtExecutor(UtFrameUtils.createDefaultCtx(), filesStmt);
+        String redacted = filesExecutor.getRedactedOriginStmtInString();
+        Assertions.assertFalse(redacted.contains("RETRY_SECRET"));
+        Assertions.assertTrue(redacted.contains("***"));
+    }
+
+    @Test
+    public void testBuildTopLevelProfileSqlStatementScenarios() {
+        // Case 1: Plain SQL keeps original text.
+        ConnectContext plainCtx = UtFrameUtils.createDefaultCtx();
+        ConnectContext.threadLocalInfo.set(plainCtx);
+        StatementBase plainStmt = SqlParser.parseSingleStatement("SELECT 1", SqlModeHelper.MODE_DEFAULT);
+        StmtExecutor plainExecutor = new StmtExecutor(plainCtx, plainStmt);
+        RuntimeProfile plainProfile = com.starrocks.common.jmockit.Deencapsulation.invoke(plainExecutor,
+                "buildTopLevelProfile");
+        String plainSql = plainProfile.getChild("Summary").getInfoString(ProfileManager.SQL_STATEMENT);
+        Assertions.assertEquals("SELECT 1", plainSql);
+
+        // Case 2: Credential SQL is redacted in profile.
+        ConnectContext filesCtx = UtFrameUtils.createDefaultCtx();
+        ConnectContext.threadLocalInfo.set(filesCtx);
+        StatementBase filesStmt = SqlParser.parseSingleStatement(
+                "SELECT * FROM FILES(\"path\"=\"s3://bucket/data.parquet\", " +
+                        "\"aws.s3.secret_key\"=\"PROFILE_SECRET\")",
+                SqlModeHelper.MODE_DEFAULT);
+        StmtExecutor filesExecutor = new StmtExecutor(filesCtx, filesStmt);
+        RuntimeProfile filesProfile = com.starrocks.common.jmockit.Deencapsulation.invoke(filesExecutor,
+                "buildTopLevelProfile");
+        String filesSql = filesProfile.getChild("Summary").getInfoString(ProfileManager.SQL_STATEMENT);
+        Assertions.assertFalse(filesSql.contains("PROFILE_SECRET"));
+        Assertions.assertTrue(filesSql.contains("***"));
+    }
+
+    @Test
+    public void testProcessQueryStatisticsUpdatesReturnRowsForOutfileOnly() {
+        // OUTFILE (and Arrow Flight) queries do not deliver result rows through the normal row
+        // batches, so context.returnRows is never accumulated from batch row sizes and must be taken
+        // from the BE-reported statistics.returnedRows. Regular queries already count rows per batch,
+        // so they must NOT pull from statistics here, otherwise the count would be doubled.
+
+        // 1) OUTFILE query: returnRows should come from statistics.returnedRows (empty result batch).
+        ConnectContext outfileCtx = UtFrameUtils.createDefaultCtx();
+        StatementBase outfileStmt = SqlParser.parseSingleStatement("select 1", SqlModeHelper.MODE_DEFAULT);
+        outfileStmt.setOrigStmt(new OriginStatement("select 1", 0));
+        StmtExecutor outfileExecutor = new StmtExecutor(outfileCtx, outfileStmt);
+
+        RowBatch outfileBatch = new RowBatch();
+        PQueryStatistics outfileStats = new PQueryStatistics();
+        outfileStats.returnedRows = 42L;
+        outfileBatch.setQueryStatistics(outfileStats);
+
+        outfileCtx.resetReturnRows();
+        outfileExecutor.processQueryStatisticsFromResult(outfileBatch, null, true);
+        Assertions.assertEquals(42L, outfileCtx.getReturnRows());
+
+        // 2) Regular (non-OUTFILE, non-Arrow-Flight) query: returnRows must NOT be pulled from
+        //    statistics; it stays at whatever the per-batch loop accumulated (0 here).
+        ConnectContext plainCtx = UtFrameUtils.createDefaultCtx();
+        StatementBase plainStmt = SqlParser.parseSingleStatement("select 1", SqlModeHelper.MODE_DEFAULT);
+        plainStmt.setOrigStmt(new OriginStatement("select 1", 0));
+        StmtExecutor plainExecutor = new StmtExecutor(plainCtx, plainStmt);
+
+        RowBatch plainBatch = new RowBatch();
+        PQueryStatistics plainStats = new PQueryStatistics();
+        plainStats.returnedRows = 99L;
+        plainBatch.setQueryStatistics(plainStats);
+
+        plainCtx.resetReturnRows();
+        plainExecutor.processQueryStatisticsFromResult(plainBatch, null, false);
+        Assertions.assertEquals(0L, plainCtx.getReturnRows());
     }
 }

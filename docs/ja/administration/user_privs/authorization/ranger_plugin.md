@@ -5,6 +5,8 @@ sidebar_position: 40
 
 # Apache Ranger で権限を管理する
 
+import ServiceDefLink from '../../../_assets/commonMarkdown/servicedef_link.mdx'
+
 [Apache Ranger](https://ranger.apache.org/) は、ユーザーが視覚的なウェブページを通じてアクセス ポリシーをカスタマイズできる集中型のセキュリティ管理フレームワークを提供します。これにより、どの役割がどのデータにアクセスできるかを決定し、Hadoop エコシステム内のさまざまなコンポーネントとサービスに対してきめ細かいデータ アクセス制御を実行できます。
 
 Apache Ranger は次のコア モジュールを提供します。
@@ -90,11 +92,7 @@ Ranger クラスターを操作する権限がない場合や、この機能が�
 このステップでは、Ranger 上で StarRocks Service を設定し、ユーザーが Ranger を通じて StarRocks オブジェクトに対するアクセス制御を実行できるようにします。
 :::
 
-1. [ranger-servicedef-starrocks.json](https://github.com/StarRocks/starrocks/blob/main/conf/ranger/ranger-servicedef-starrocks.json) を StarRocks FE マシンまたは Ranger マシンの任意のディレクトリにコピーします。
-
-   ```SQL
-   wget https://github.com/StarRocks/starrocks/blob/main/conf/ranger/ranger-servicedef-starrocks.json
-   ```
+<ServiceDefLink />
 
    :::note
    Ranger の自動補完機能が必要ない場合 (つまり、ranger-starrocks-plugin をインストールしていない場合)、.json ファイルの `implClass` を空に設定する必要があります。

@@ -45,8 +45,6 @@ import com.starrocks.proto.PCancelPlanFragmentRequest;
 import com.starrocks.proto.PCancelPlanFragmentResult;
 import com.starrocks.proto.PCollectQueryStatisticsResult;
 import com.starrocks.proto.PExecPlanFragmentResult;
-import com.starrocks.proto.PFetchArrowSchemaRequest;
-import com.starrocks.proto.PFetchArrowSchemaResult;
 import com.starrocks.proto.PFetchDataResult;
 import com.starrocks.proto.PGetFileSchemaResult;
 import com.starrocks.proto.PListFailPointResponse;
@@ -76,6 +74,38 @@ import java.util.concurrent.Future;
 public class BackendServiceClient {
     private static final Logger LOG = LogManager.getLogger(BackendServiceClient.class);
 
+    // Check if the exception is a connection pool exception (NoSuchElementException),
+    // either thrown directly or wrapped in a RuntimeException.
+    //
+    // Call chain: BackendServiceClient → service.execPlanFragmentAsync(pRequest)
+    //   → ProtobufRpcProxy.invoke()          // JDK dynamic proxy (InvocationHandler)
+    //     → RpcChannel.getConnection()        // RpcChannel.java line 73
+    //       → ChannelPool.getChannel()        // ChannelPool.java line 77
+    //         → GenericObjectPool.borrowObject()  // throws NoSuchElementException
+    //
+    // ChannelPool.getChannel() catches all Exceptions and re-throws as RuntimeException:
+    //   } catch (Exception e) {
+    //       LOGGER.log(Level.SEVERE, e.getMessage(), e);
+    //       throw new RuntimeException(e.getMessage(), e);  // wraps NoSuchElementException
+    //   }
+    //
+    // ProtobufRpcProxy.invoke() does NOT catch or re-wrap this RuntimeException,
+    // so it propagates directly to BackendServiceClient.
+    //
+    // Source: https://github.com/baidu/Jprotobuf-rpc-socket (jprotobuf-rpc-core-4.2.1)
+    //   - ChannelPool.java: com.baidu.jprotobuf.pbrpc.transport.ChannelPool.getChannel()
+    //   - RpcChannel.java: com.baidu.jprotobuf.pbrpc.transport.RpcChannel.getConnection()
+    //   - ProtobufRpcProxy.java: com.baidu.jprotobuf.pbrpc.client.ProtobufRpcProxy.invoke()
+    static boolean isConnectionPoolException(Throwable e) {
+        if (e instanceof NoSuchElementException) {
+            return true;
+        }
+        if (e instanceof RuntimeException && e.getCause() instanceof NoSuchElementException) {
+            return true;
+        }
+        return false;
+    }
+
     private BackendServiceClient() {
     }
 
@@ -90,22 +120,24 @@ public class BackendServiceClient {
             final PBackendService service = BrpcProxy.getBackendService(address);
             TalkTimeoutController.setTalkTimeout(Config.brpc_send_plan_fragment_timeout_ms);
             return service.execPlanFragmentAsync(pRequest);
-        } catch (NoSuchElementException e) {
-            try {
-                // retry
-                try {
-                    Thread.sleep(10);
-                } catch (InterruptedException interruptedException) {
-                    // do nothing
-                }
-                final PBackendService service = BrpcProxy.getBackendService(address);
-                return service.execPlanFragmentAsync(pRequest);
-            } catch (NoSuchElementException noSuchElementException) {
-                LOG.warn("Execute plan fragment retry failed, address={}:{}",
-                        address.getHostname(), address.getPort(), noSuchElementException);
-                throw new RpcException(address.hostname, e.getMessage());
-            }
         } catch (Throwable e) {
+            if (isConnectionPoolException(e)) {
+                // retry once for transient connection pool failures
+                try {
+                    Thread.sleep(Math.max(0, Config.brpc_connection_pool_retry_wait_time_ms));
+                } catch (InterruptedException interruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                try {
+                    final PBackendService service = BrpcProxy.getBackendService(address);
+                    return service.execPlanFragmentAsync(pRequest);
+                } catch (Throwable retryException) {
+                    LOG.warn("Execute plan fragment retry failed, address={}:{}",
+                            address.getHostname(), address.getPort(), retryException);
+                    throw new RpcException(retryException.getMessage() + ", host: " + address.hostname,
+                            retryException);
+                }
+            }
             LOG.warn("Execute plan fragment catch a exception, address={}:{}",
                     address.getHostname(), address.getPort(), e);
             throw new RpcException(address.hostname, e.getMessage());
@@ -132,7 +164,7 @@ public class BackendServiceClient {
 
     public Future<PCancelPlanFragmentResult> cancelPlanFragmentAsync(
             TNetworkAddress address, TUniqueId queryId, TUniqueId finstId, PPlanFragmentCancelReason cancelReason,
-            boolean isPipeline) throws RpcException {
+            boolean isPipeline, String errorMessage) throws RpcException {
         final PCancelPlanFragmentRequest pRequest = new PCancelPlanFragmentRequest();
         PUniqueId uid = new PUniqueId();
         uid.hi = finstId.hi;
@@ -144,25 +176,31 @@ public class BackendServiceClient {
         qid.hi = queryId.hi;
         qid.lo = queryId.lo;
         pRequest.queryId = qid;
+        // Set error message for INTERNAL_ERROR to propagate actual error to BE
+        if (errorMessage != null && !errorMessage.isEmpty()) {
+            pRequest.errorMessage = errorMessage;
+        }
         try {
             final PBackendService service = BrpcProxy.getBackendService(address);
             return service.cancelPlanFragmentAsync(pRequest);
-        } catch (NoSuchElementException e) {
-            // retry
-            try {
-                try {
-                    Thread.sleep(10);
-                } catch (InterruptedException interruptedException) {
-                    // do nothing
-                }
-                final PBackendService service = BrpcProxy.getBackendService(address);
-                return service.cancelPlanFragmentAsync(pRequest);
-            } catch (NoSuchElementException noSuchElementException) {
-                LOG.warn("Cancel plan fragment retry failed, address={}:{}",
-                        address.getHostname(), address.getPort(), noSuchElementException);
-                throw new RpcException(address.hostname, e.getMessage());
-            }
         } catch (Throwable e) {
+            if (isConnectionPoolException(e)) {
+                // retry once for transient connection pool failures
+                try {
+                    Thread.sleep(Math.max(0, Config.brpc_connection_pool_retry_wait_time_ms));
+                } catch (InterruptedException interruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                try {
+                    final PBackendService service = BrpcProxy.getBackendService(address);
+                    return service.cancelPlanFragmentAsync(pRequest);
+                } catch (Throwable retryException) {
+                    LOG.warn("Cancel plan fragment retry failed, address={}:{}",
+                            address.getHostname(), address.getPort(), retryException);
+                    throw new RpcException(retryException.getMessage() + ", host: " + address.hostname,
+                            retryException);
+                }
+            }
             LOG.warn("Cancel plan fragment catch a exception, address={}:{}",
                     address.getHostname(), address.getPort(), e);
             throw new RpcException(address.hostname, e.getMessage());
@@ -312,17 +350,6 @@ public class BackendServiceClient {
             return service.processDictionaryCache(request);
         } catch (Throwable e) {
             LOG.warn("failed to execute processDictionaryCache, address={}:{}", address.getHostname(), address.getPort(), e);
-            throw new RpcException(address.hostname, e.getMessage());
-        }
-    }
-
-    public Future<PFetchArrowSchemaResult> fetchArrowSchema(
-            TNetworkAddress address, PFetchArrowSchemaRequest request) throws RpcException {
-        try {
-            final PBackendService service = BrpcProxy.getBackendService(address);
-            return service.fetchArrowSchema(request);
-        } catch (Throwable e) {
-            LOG.warn("failed to execute fetchArrowSchema, address={}:{}", address.getHostname(), address.getPort(), e);
             throw new RpcException(address.hostname, e.getMessage());
         }
     }

@@ -41,7 +41,6 @@ import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
-import com.starrocks.connector.hive.HiveWriteUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
@@ -172,11 +171,6 @@ public class InsertAnalyzer {
         }
 
         if (table.isIcebergTable() || table.isHiveTable()) {
-            if (table.isHiveTable() && table.isUnPartitioned() &&
-                    HiveWriteUtils.isS3Url(table.getTableLocation()) && insertStmt.isOverwrite()) {
-                throw new SemanticException("Unsupported insert overwrite hive unpartitioned table with s3 location");
-            }
-
             if (table.isHiveTable() && ((HiveTable) table).getHiveTableType() != HiveTable.HiveTableType.MANAGED_TABLE &&
                     !session.getSessionVariable().enableWriteHiveExternalTable()) {
                 throw new SemanticException("Only support to write hive managed table, tableType: " +
@@ -266,7 +260,8 @@ public class InsertAnalyzer {
                         String missingKeyColumns = String.join(",", requiredKeyColumns);
                         ErrorReport.reportSemanticException(ErrorCode.ERR_MISSING_KEY_COLUMNS, missingKeyColumns);
                     }
-                    if (targetColumns.size() < olapTable.getBaseSchemaWithoutGeneratedColumn().size()) {
+                    if (targetColumns.size() < olapTable.getBaseSchemaWithoutGeneratedColumn().size() && 
+                            session.getSessionVariable().isEnableInsertPartialUpdate()) {
                         insertStmt.setUsePartialUpdate();
                         // mark if partial update for auto increment column if and only if:
                         // 1. There is auto increment defined in base schema
@@ -430,30 +425,45 @@ public class InsertAnalyzer {
             Locker locker = new Locker(session.getQueryId());
             locker.lockTableWithIntensiveDbLock(database.getId(), targetTable.getId(), LockType.READ);
             try {
-                // get target column names
-                List<String> targetColumnNames = insertStmt.getTargetColumnNames();
-                if (targetColumnNames == null) {
-                    targetColumnNames = ((OlapTable) targetTable).getBaseSchemaWithoutGeneratedColumn().stream()
-                            .map(Column::getName).collect(Collectors.toList());
-                }
-
-                // get select column names, null if it is not slot ref column
+                // get select column names, null if it is not slot ref column.
+                // selectColumnNames: source column names used to locate the file column to rewrite.
+                // selectOutputNames: output names (alias if present, else source name) used to look up the
+                //                    target table column type in BY NAME mode.
                 List<String> selectColumnNames = Lists.newArrayList();
+                List<String> selectOutputNames = Lists.newArrayList();
                 List<SelectListItem> listItems = selectRelation.getSelectList().getItems();
                 for (SelectListItem item : listItems) {
                     if (item.isStar()) {
-                        selectColumnNames.addAll(fileTable.getFullSchema().stream().map(Column::getName)
-                                .collect(Collectors.toList()));
+                        List<String> fileColNames = fileTable.getFullSchema().stream().map(Column::getName)
+                                .collect(Collectors.toList());
+                        selectColumnNames.addAll(fileColNames);
+                        selectOutputNames.addAll(fileColNames);
                         continue;
                     }
 
                     Expr expr = item.getExpr();
                     if (expr instanceof SlotRef) {
-                        selectColumnNames.add(((SlotRef) expr).getColumnName());
+                        String srcName = ((SlotRef) expr).getColumnName();
+                        selectColumnNames.add(srcName);
+                        String alias = item.getAlias();
+                        selectOutputNames.add(alias != null ? alias : srcName);
                         continue;
                     }
 
                     selectColumnNames.add(null);
+                    selectOutputNames.add(null);
+                }
+
+                // get target column names
+                List<String> targetColumnNames;
+                if (insertStmt.isColumnMatchByName()) {
+                    targetColumnNames = selectOutputNames;
+                } else {
+                    targetColumnNames = insertStmt.getTargetColumnNames();
+                    if (targetColumnNames == null) {
+                        targetColumnNames = ((OlapTable) targetTable).getBaseSchemaWithoutGeneratedColumn().stream()
+                                .map(Column::getName).collect(Collectors.toList());
+                    }
                 }
 
                 if (targetColumnNames.size() != selectColumnNames.size()) {
@@ -488,6 +498,10 @@ public class InsertAnalyzer {
                     // file table function table should use original column name because BE is case-sensitive when reading columns.
                     String origColumnName = oldCol.getName();
                     newCol.setName(origColumnName);
+                    // FileScanNode will set all slot nullable, it checks null in OlapTableSink if dest table column is not null.
+                    // Currently, the nullable property in files() table is always true.
+                    // So we keep the old column nullable property.
+                    newCol.setIsAllowNull(oldCol.isAllowNull());
                     newFileTableColumns.put(origColumnName, newCol);
                 }
 

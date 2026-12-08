@@ -32,6 +32,7 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.QueryState;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.RunMode;
 import com.starrocks.sql.analyzer.Analyzer;
 import com.starrocks.sql.ast.AnalyzeStmt;
 import com.starrocks.sql.ast.DropHistogramStmt;
@@ -125,7 +126,8 @@ public class StatisticsExecutorTest extends PlanTestBase {
             }
         };
 
-        Assertions.assertThrows(DdlException.class, () -> collectJob.collectStatisticSync(sql, context));
+        AnalyzeStatus analyzeStatus = new NativeAnalyzeStatus();
+        Assertions.assertThrows(DdlException.class, () -> collectJob.collectStatisticSync(sql, context, analyzeStatus));
 
         new Expectations(context) {
             {
@@ -134,7 +136,7 @@ public class StatisticsExecutorTest extends PlanTestBase {
             }
         };
 
-        collectJob.collectStatisticSync(sql, context);
+        collectJob.collectStatisticSync(sql, context, analyzeStatus);
     }
 
     @Test
@@ -145,13 +147,17 @@ public class StatisticsExecutorTest extends PlanTestBase {
             public List<TStatisticData> executeStatisticDQL(ConnectContext context, String sql) {
                 Assertions.assertEquals(
                         "SELECT cast(8 as INT), column_name, sum(row_count), cast(sum(data_size) as bigint), " +
-                                "hll_union_agg(ndv), sum(null_count),  cast(max(cast(max as string)) as string), " +
-                                "cast(min(cast(min as string)) as string), max(update_time) FROM external_column_statistics " +
+                                "hll_union_agg(ndv), sum(null_count),  " +
+                                "cast(max(cast(nullif(max, '') as string)) as string), " +
+                                "cast(min(cast(nullif(min, '') as string)) as string), " +
+                                "max(update_time) FROM external_column_statistics " +
                                 "WHERE table_uuid = \"hive0.partitioned_db.t1.0\" " +
                                 "and column_name in (\"c2\") GROUP BY table_uuid, column_name UNION ALL " +
                                 "SELECT cast(8 as INT), column_name, sum(row_count), cast(sum(data_size) as bigint), " +
-                                "hll_union_agg(ndv), sum(null_count),  cast(max(cast(max as bigint)) as string), " +
-                                "cast(min(cast(min as bigint)) as string), max(update_time) " +
+                                "hll_union_agg(ndv), sum(null_count),  " +
+                                "cast(max(cast(nullif(max, '') as bigint)) as string), " +
+                                "cast(min(cast(nullif(min, '') as bigint)) as string), " +
+                                "max(update_time) " +
                                 "FROM external_column_statistics WHERE table_uuid = \"hive0.partitioned_db.t1.0\"" +
                                 " and column_name in (\"c1\") GROUP BY table_uuid, column_name", sql);
                 return Lists.newArrayList();
@@ -307,7 +313,8 @@ public class StatisticsExecutorTest extends PlanTestBase {
         AnalyzeStmt stmt = (AnalyzeStmt) analyzeSuccess(sql);
         StmtExecutor executor = new StmtExecutor(connectContext, stmt);
         AnalyzeStatus analyzeStatus = new NativeAnalyzeStatus(1, 2, 3, Lists.newArrayList(),
-                StatsConstants.AnalyzeType.FULL, StatsConstants.ScheduleType.SCHEDULE, Maps.newHashMap(), LocalDateTime.MIN);
+                StatsConstants.AnalyzeType.FULL, StatsConstants.ScheduleType.SCHEDULE, Maps.newHashMap(),
+                LocalDateTime.now());
 
         Database db = connectContext.getGlobalStateMgr().getMetadataMgr().getDb(connectContext, "default_catalog", "test");
         Table table =
@@ -315,8 +322,32 @@ public class StatisticsExecutorTest extends PlanTestBase {
 
         Config.lake_background_warehouse = "xxx";
         Deencapsulation.invoke(executor, "executeAnalyze", connectContext, stmt, analyzeStatus, db, table);
-        Assertions.assertTrue(analyzeStatus.getReason().contains("Warehouse xxx not exist"));
+        // Warehouse validation only happens in SHARED_DATA mode
+        if (RunMode.isSharedDataMode()) {
+            Assertions.assertTrue(analyzeStatus.getReason() != null &&
+                    analyzeStatus.getReason().contains("Warehouse xxx not exist"));
+        }
         Config.lake_background_warehouse = "default_warehouse";
         FeConstants.enableUnitStatistics = true;
+    }
+
+    @Test
+    public void testDropHistogramWithEmptyColumnNames() {
+        // Test that dropHistogram and dropExternalHistogram methods handle empty column lists
+        // without throwing exceptions (which would happen if SQL with "in ()" was generated)
+        StatisticExecutor statisticExecutor = new StatisticExecutor();
+        ConnectContext context = StatisticUtils.buildConnectContext();
+
+        // Should not throw any exception when columnNames is empty
+        statisticExecutor.dropHistogram(context, 1L, Lists.newArrayList());
+        statisticExecutor.dropHistogram(context, 1L, null);
+
+        // Should not throw any exception when columnNames is empty for external histogram
+        statisticExecutor.dropExternalHistogram(context, "test-uuid", Lists.newArrayList());
+        statisticExecutor.dropExternalHistogram(context, "test-uuid", null);
+
+        // Should not throw any exception for the overloaded version with catalog/db/table names
+        statisticExecutor.dropExternalHistogram(context, "catalog", "db", "table", Lists.newArrayList());
+        statisticExecutor.dropExternalHistogram(context, "catalog", "db", "table", null);
     }
 }

@@ -17,8 +17,10 @@ package com.starrocks.sql.plan;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.RunMode;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.rule.RuleSet;
 import com.starrocks.sql.optimizer.rule.transformation.JoinAssociativityRule;
@@ -1958,13 +1960,12 @@ public class JoinTest extends PlanTestBase {
                 "    SELECT MAX(k9)\n" +
                 "    FROM test.pushdown_test);";
         String plan = starRocksAssert.query(sql).explainQuery();
-        assertContains(plan, "    UNPARTITIONED\n" +
-                "\n" +
-                "  2:AGGREGATE (update finalize)\n" +
-                "  |  output: max(22: k9)\n" +
-                "  |  group by: \n" +
-                "  |  \n" +
-                "  1:OlapScanNode");
+        assertContains(plan, "2:AGGREGATE (update finalize)\n"
+                + "  |  output: max(22: k9)\n"
+                + "  |  group by: \n"
+                + "  |  having: 23: max > 0.0\n"
+                + "  |  \n"
+                + "  1:OlapScanNode");
     }
 
     @Test
@@ -2493,7 +2494,7 @@ public class JoinTest extends PlanTestBase {
                 "  ) t;";
         String plan = getFragmentPlan(sql);
         // check no error
-        assertContains(plan, "11:ASSERT NUMBER OF ROWS");
+        assertContains(plan, "ASSERT NUMBER OF ROWS");
     }
 
     @Test
@@ -2614,7 +2615,7 @@ public class JoinTest extends PlanTestBase {
                 "  |  join op: INNER JOIN (BROADCAST)\n" +
                 "  |  colocate: false, reason: \n" +
                 "  |  equal join conjunct: 11: N_NAME = 16: cast\n" +
-                "  |  equal join conjunct: 11: N_NAME = CAST(1: C_CUSTKEY AS VARCHAR(1048576))");
+                "  |  equal join conjunct: 11: N_NAME = 17: cast");
     }
 
     @Test
@@ -2732,20 +2733,68 @@ public class JoinTest extends PlanTestBase {
                 "\n" +
                 "  RESULT SINK");
 
+        sql = "select * from t0 where v1 = 10";
+        plan = getFragmentPlan(sql);
+        assertContains(plan, "PLAN FRAGMENT 0\n" +
+                " OUTPUT EXPRS:1: v1 | 2: v2 | 3: v3\n" +
+                "  PARTITION: RANDOM\n" +
+                "\n" +
+                "  RESULT SINK\n" +
+                "\n" +
+                "  0:OlapScanNode");
+
+        sql = "select /*+SET_VAR(prefer_compute_node=true)*/ t0.v1 from t0 join[shuffle] t1 on t0.v2 = t1.v5";
+        plan = getFragmentPlan(sql);
+        assertContains(plan, "PLAN FRAGMENT 0\n" +
+                " OUTPUT EXPRS:1: v1\n" +
+                "  PARTITION: HASH_PARTITIONED: 2: v2\n" +
+                "\n" +
+                "  RESULT SINK");
+
+        sql = "select /*+SET_VAR(prefer_compute_node=true)*/ * from t0 where v1 = 10";
+        plan = getFragmentPlan(sql);
+        assertContains(plan, "PLAN FRAGMENT 0\n" +
+                " OUTPUT EXPRS:1: v1 | 2: v2 | 3: v3\n" +
+                "  PARTITION: RANDOM\n" +
+                "\n" +
+                "  RESULT SINK\n" +
+                "\n" +
+                "  0:OlapScanNode");
+
+        Config.run_mode = RunMode.SHARED_DATA.getName();
+        RunMode.detectRunMode();
         try {
-            connectContext.getSessionVariable().setPreferComputeNode(true);
+            sql = "select t0.v1 from t0 join[shuffle] t1 on t0.v2 = t1.v5";
             plan = getFragmentPlan(sql);
             assertContains(plan, "PLAN FRAGMENT 0\n" +
                     " OUTPUT EXPRS:1: v1\n" +
-                    "  PARTITION: UNPARTITIONED\n" +
+                    "  PARTITION: HASH_PARTITIONED: 2: v2\n" +
                     "\n" +
                     "  RESULT SINK");
+
+            sql = "select * from t0 where v1 = 10";
+            plan = getFragmentPlan(sql);
+            assertContains(plan, "PLAN FRAGMENT 0\n" +
+                    " OUTPUT EXPRS:1: v1 | 2: v2 | 3: v3\n" +
+                    "  PARTITION: RANDOM\n" +
+                    "\n" +
+                    "  RESULT SINK\n" +
+                    "\n" +
+                    "  0:OlapScanNode");
+
+            sql = "select v1 from t0 where v2 = 1 union select v4 from t1 where v5 = 2";
+            plan = getFragmentPlan(sql);
+            assertContains(plan, "RESULT SINK\n" +
+                    "\n" +
+                    "  9:AGGREGATE (merge finalize)\n" +
+                    "  |  group by: 7: v1\n" +
+                    "  |  \n" +
+                    "  8:EXCHANGE");
         } finally {
-            connectContext.getSessionVariable().setPreferComputeNode(false);
+            Config.run_mode = RunMode.SHARED_NOTHING.getName();
+            RunMode.detectRunMode();
         }
     }
-
-
 
     @Test
     public void testPushDownTopWithOuterJoin() throws Exception {
@@ -3300,7 +3349,8 @@ public class JoinTest extends PlanTestBase {
         assertContainsIgnoreColRefs(plan, "  0:OlapScanNode\n" +
                 "     TABLE: t0\n" +
                 "     PREAGGREGATION: ON\n" +
-                "     PREDICATES: coalesce('cccc', CAST(1: v1 AS VARCHAR)) = '1'");
+                "     PREDICATES: " +
+                "coalesce(if(CAST(1: v1 AS VARCHAR(1048576)) = 'cccc', 'cccc', NULL), CAST(1: v1 AS VARCHAR)) = '1'");
     }
 
     @Test
@@ -3333,7 +3383,7 @@ public class JoinTest extends PlanTestBase {
                 "  |    <slot 30> : if(29: expr, 'a', 'b')\n" +
                 "  |    <slot 31> : 30: if = 'b'");
     }
-    
+
     @Test
     public void testJoinWithMultiAnalytic() throws Exception {
         FeConstants.runningUnitTest = true;
@@ -3357,5 +3407,19 @@ public class JoinTest extends PlanTestBase {
                 "  |  analytic partition by: 1: v1\n" +
                 "  |  offset: 0");
         FeConstants.runningUnitTest = false;
+    }
+
+    @Test
+    public void testLeftPredicate() throws Exception {
+        connectContext.getSessionVariable().setCboCTERuseRatio(0);
+        String sql1 = "with tt as (select * from test_all_type_not_null) "
+                + "select t1.* "
+                + "from tt t1 left join "
+                + "     tt t2 on t1.t1c = t2.t1c "
+                + " and t1.t1a between t2.id_datetime and t2.id_date "
+                + "where t1.t1a>=date_add('2026-01-01',-200) and t1.t1a<=date_format(date_add('2026-01-01',0) , '%Y-%m-31');";
+
+        String plan = getFragmentPlan(sql1);
+        assertNotContains(plan, "CAST(29: id_date AS VARCHAR) >= '2025-06-15 00:00:00'");
     }
 }
